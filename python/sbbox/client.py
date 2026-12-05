@@ -13,6 +13,16 @@ from .templates import AsyncTemplates, Templates
 from .types import Limits, Regions, Usage
 
 
+def _check_pools(transport: object, long_transport: object, limits: object, long_limits: object) -> None:
+    # A transport the caller supplies owns its connections: the SDK cannot size it.
+    if transport is not None and limits is not None:
+        raise ValueError("limits= has no effect with transport=: size the pool on your transport")
+    if (long_transport is not None or transport is not None) and long_limits is not None:
+        raise ValueError(
+            "long_limits= has no effect with transport= / long_transport=: size the pool on your transport"
+        )
+
+
 class Client:
     """Synchronous SB-Box client.
 
@@ -24,7 +34,8 @@ class Client:
     waits at most ``pool_timeout`` seconds for a free connection, then raises
     :class:`~sbbox.PoolTimeoutError`. ``default_headers`` are added to every request; ``auth`` is
     an ``httpx.Auth`` run on every request (for example to refresh a credential). ``transport`` /
-    ``long_transport`` replace the pools altogether.
+    ``long_transport`` replace the pools altogether: you own pooling then, the SDK sets no limit
+    (and refuses ``limits`` / ``long_limits`` next to them).
     """
 
     def __init__(
@@ -43,6 +54,7 @@ class Client:
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
+        _check_pools(transport, long_transport, limits, long_limits)
         self._core = _Core(
             api_key,
             base_url,
@@ -110,6 +122,7 @@ class AsyncClient:
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
+        _check_pools(transport, long_transport, limits, long_limits)
         self._core = _Core(
             api_key,
             base_url,

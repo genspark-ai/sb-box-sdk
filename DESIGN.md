@@ -76,7 +76,10 @@ Per-language spelling of the 0.2 client options and additions (same behaviour ev
 | disk / template | `grow_disk`, `migrate` | `growDisk`, `migrate` | `GrowDisk`, `Migrate` | `grow_disk`, `migrate` |
 | new errors | `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError` | same names | `*PoolTimeoutError`, `*ResultUnknownError`, `*IncompleteWriteError` | `Error::PoolTimeout`, `ResultUnknown`, `IncompleteWrite` |
 
-A caller that supplies its own transport owns connection pooling for it.
+A caller that supplies its own transport owns connection pooling for it: the SDK applies no
+limit to it by default, in every language. An explicit limit next to it is applied where the
+SDK keeps the count itself (TypeScript, Go, Rust) and refused where the limit lives in the
+transport (Python).
 
 Errors: see `API.md` table — one base class `SbBoxError` with `status`, `code`, `message`, `detail`
 (raw parsed body), `retry_after`, `request_id` (the `x-request-id` header when present).

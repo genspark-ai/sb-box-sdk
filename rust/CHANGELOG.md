@@ -19,7 +19,7 @@ For services that drive many sandboxes from one process, plus guide parity
   `exec_stream`, `run_code`, file transfer, `commands` wait / connect, `pty` connect) no longer
   share one. Sized with `ClientBuilder::limits(PoolLimits)` / `long_limits(PoolLimits)`
   (100 / 200 concurrent requests, 20 idle connections); `long_http_client(..)` next to
-  `http_client(..)`.
+  `http_client(..)`. A client you supply is unbounded unless limits are set.
 - `ClientBuilder::pool_timeout` (15 s): waiting for a free slot in a pool has its own budget
   and its own error, `Error::PoolTimeout` (`Error::is_transport()`); nothing was sent, and it
   is never retried. A long-running call holds its slot until its body or stream is finished or

@@ -87,7 +87,8 @@ response body is read, or the stream is finished or dropped), so `long_limits` i
 of commands, streams and transfers that can be in flight at once. A call that finds no free
 slot within `pool_timeout` fails with `Error::PoolTimeout`; nothing was sent.
 `.http_client(..)` / `.long_http_client(..)` replace the `reqwest::Client` of each pool with
-your own.
+your own. Pooling is then yours: the SDK sets no bound for a client you supply unless you also
+set `.limits(..)` / `.long_limits(..)`.
 
 ### Large files
 

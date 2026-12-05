@@ -1367,6 +1367,48 @@ async fn long_running_calls_use_the_long_pool() {
 }
 
 #[tokio::test]
+async fn your_own_http_client_owns_pooling() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/regions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"regions": ["westus2"], "default": "westus2"}))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .mount(&server)
+        .await;
+    // More calls than the default budget (100), each held longer than the pool wait: with a
+    // client of the caller's the SDK sets no bound, so none of them times out waiting.
+    let c = builder(&server)
+        .http_client(reqwest::Client::new())
+        .pool_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let results = futures_util::future::join_all((0..130).map(|_| c.regions())).await;
+    assert!(
+        results.iter().all(|r| r.is_ok()),
+        "{:?}",
+        results.iter().find(|r| r.is_err())
+    );
+    // An explicit limit is still applied to it.
+    let c = builder(&server)
+        .http_client(reqwest::Client::new())
+        .limits(sbbox::PoolLimits::new(1))
+        .pool_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let results = futures_util::future::join_all((0..3).map(|_| c.regions())).await;
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(Error::PoolTimeout(_))))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn a_full_long_pool_times_out_while_short_calls_go_through() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

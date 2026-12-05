@@ -203,6 +203,10 @@ impl ClientBuilder {
                 .map_err(|e| Error::Config(format!("default header {name:?}: {e}")))?;
             headers.insert(n, v);
         }
+        // A pool the caller supplies is the caller's to size: the SDK bounds it only when a
+        // limit was set explicitly. A supplied client without a long one carries both kinds.
+        let short_owned = self.http.is_some();
+        let long_owned = self.long_http.is_some() || self.http.is_some();
         let limits = self.limits.unwrap_or(DEFAULT_LIMITS);
         let long_limits = self.long_limits.unwrap_or(DEFAULT_LONG_LIMITS);
         if limits.max_connections == 0 || long_limits.max_connections == 0 {
@@ -210,6 +214,14 @@ impl ClientBuilder {
                 "pool limits: max_connections must be at least 1".into(),
             ));
         }
+        let bound = |owned: bool, explicit: Option<PoolLimits>, default: PoolLimits| match explicit
+        {
+            Some(l) => l.max_connections,
+            None if owned => tokio::sync::Semaphore::MAX_PERMITS,
+            None => default.max_connections,
+        };
+        let short_max = bound(short_owned, self.limits, DEFAULT_LIMITS);
+        let long_max = bound(long_owned, self.long_limits, DEFAULT_LONG_LIMITS);
         let make = |l: PoolLimits| {
             reqwest::Client::builder()
                 .pool_max_idle_per_host(l.max_idle_per_host)
@@ -217,8 +229,6 @@ impl ClientBuilder {
                 .build()
                 .map_err(|e| Error::Config(format!("http client: {e}")))
         };
-        // A caller-supplied client without a long one carries both kinds of call (the caller
-        // owns the connections then); the two gates still bound each kind separately.
         let (http, long_http) = match (self.http, self.long_http) {
             (Some(h), Some(l)) => (h, l),
             (Some(h), None) => (h.clone(), h),
@@ -227,8 +237,8 @@ impl ClientBuilder {
         };
         Ok(Client {
             t: Arc::new(Transport {
-                short: Pool::new(http, limits.max_connections),
-                long: Pool::new(long_http, long_limits.max_connections),
+                short: Pool::new(http, short_max),
+                long: Pool::new(long_http, long_max),
                 pool_timeout: self.pool_timeout.unwrap_or(DEFAULT_POOL_TIMEOUT),
                 headers,
                 hook: self.hook,

@@ -127,6 +127,7 @@ export class SbBox {
     const ua = `sbbox-typescript-sdk/${SDK_VERSION} (+https://www.genspark.ai/sb-box/docs)` + (opts.userAgentSuffix ? ` ${opts.userAgentSuffix}` : '')
     this.http = new Http({
       apiKey, baseUrl: this.baseUrl, timeout: opts.timeout ?? 60, retries: opts.retries ?? 3, userAgent: ua, fetch: f,
+      ownFetch: opts.fetch !== undefined, ownLongFetch: opts.longFetch !== undefined || opts.fetch !== undefined,
       longFetch: opts.longFetch, defaultHeaders: opts.defaultHeaders, onRequest: opts.onRequest,
       limits: opts.limits, longLimits: opts.longLimits, poolTimeout: opts.poolTimeout,
     })

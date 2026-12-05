@@ -36,6 +36,9 @@ export interface HttpOptions {
   fetch: typeof fetch
   /** `fetch` for the long-running calls; defaults to `fetch`. */
   longFetch?: typeof fetch
+  /** The caller supplied `fetch` / `longFetch`: that budget is unbounded unless a limit is set. */
+  ownFetch?: boolean
+  ownLongFetch?: boolean
   defaultHeaders?: Record<string, string>
   onRequest?: (req: OutgoingRequest) => void | Promise<void>
   limits?: PoolLimits
@@ -187,8 +190,9 @@ export class Http {
       }
     }
     this.opts = opts
-    this.gate = new Gate(maxConnections('limits', opts.limits, DEFAULT_MAX_CONNECTIONS))
-    this.longGate = new Gate(maxConnections('longLimits', opts.longLimits, DEFAULT_LONG_MAX_CONNECTIONS))
+    // A caller that supplies its own fetch owns pooling for it: no bound unless one is set.
+    this.gate = new Gate(maxConnections('limits', opts.limits, opts.ownFetch ? Infinity : DEFAULT_MAX_CONNECTIONS))
+    this.longGate = new Gate(maxConnections('longLimits', opts.longLimits, opts.ownLongFetch ? Infinity : DEFAULT_LONG_MAX_CONNECTIONS))
     const pt = opts.poolTimeout === undefined ? DEFAULT_POOL_TIMEOUT : opts.poolTimeout
     if (pt !== null && (typeof pt !== 'number' || Number.isNaN(pt) || pt < 0)) throw new TypeError('poolTimeout must be a number of seconds >= 0, or null')
     this.poolTimeoutMs = pt === null || !Number.isFinite(pt) ? null : pt * 1000

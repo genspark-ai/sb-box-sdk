@@ -8,7 +8,8 @@ For services that drive many sandboxes from one process, plus guide parity
 Transport
 - Two connection pools: short calls and long-running calls (`exec`, `exec_stream`, `run_code`,
   file transfer, `commands.*.wait/connect`, `pty.connect`) no longer share one. Sized with
-  `Client(limits=…, long_limits=…)`; `long_transport=` next to `transport=`.
+  `Client(limits=…, long_limits=…)`; `long_transport=` next to `transport=`. A transport you
+  supply owns its pool: the SDK sets no limit and refuses `limits=` / `long_limits=` next to it.
 - `Client(pool_timeout=15)`: waiting for a free connection has its own budget and raises
   `PoolTimeoutError` (a `TransportError`); it used to inherit the request timeout. Not retried.
 - `Client(default_headers=…)` and `Client(auth=httpx.Auth)`.

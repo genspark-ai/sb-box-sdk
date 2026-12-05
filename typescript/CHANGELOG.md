@@ -10,6 +10,7 @@ For services that drive many sandboxes from one process, plus guide parity
   `runCode`, file transfer, background-command `wait` / `connect`, `pty` `connect`) no longer
   compete. Sized with `new SbBox({ limits: { maxConnections }, longLimits: { maxConnections } })`
   (100 / 200; there was no bound before — `Infinity` removes it); `longFetch` next to `fetch`.
+- A `fetch` / `longFetch` you supply is unbounded unless `limits` / `longLimits` are set.
 - `poolTimeout` (15 s): waiting for a free slot has its own budget and throws `PoolTimeoutError`
   (an `SbBoxConnectionError`) before anything is sent. Not retried.
 - `defaultHeaders` and `onRequest` (a hook that can change the headers of every request).

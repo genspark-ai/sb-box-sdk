@@ -76,6 +76,18 @@ def test_two_pools_by_default_and_sized_by_limits() -> None:
     c.close()
 
 
+def test_limits_are_refused_next_to_your_own_transport(api: MockAPI) -> None:
+    t = httpx.MockTransport(api.handler)
+    for kw in (
+        {"transport": t, "limits": httpx.Limits(max_connections=1)},
+        {"transport": t, "long_limits": httpx.Limits(max_connections=1)},
+        {"long_transport": t, "long_limits": httpx.Limits(max_connections=1)},
+    ):
+        with pytest.raises(ValueError, match="has no effect"):
+            sbbox.Client("gsk-test-key", **kw)  # type: ignore[arg-type]
+    sbbox.Client("gsk-test-key", long_transport=t, limits=httpx.Limits(max_connections=1)).close()
+
+
 def test_long_running_calls_use_the_long_pool() -> None:
     short, long = MockAPI(), MockAPI()
     c = sbbox.Client(

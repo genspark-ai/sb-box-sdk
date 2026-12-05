@@ -132,7 +132,8 @@ leave the `for await` loop; a stream you start and then abandon keeps it.
 
 The SDK sends through the runtime's `fetch`, which has no per-client connection pool to size, so
 the client keeps these budgets itself. To control the sockets as well (keep-alive, proxy), pass
-your own `fetch` / `longFetch`.
+your own `fetch` / `longFetch`. Pooling is then yours: the SDK sets no budget for a `fetch` you
+supply unless you also set `limits` / `longLimits`.
 
 ## Large files
 

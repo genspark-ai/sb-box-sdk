@@ -539,6 +539,20 @@ describe('transport options', () => {
     expect((await c.sandboxes.get('sbx-1')).id).toBe('sbx-1') // the slot came back
   })
 
+  it('your own fetch owns pooling: no budget unless a limit is set', async () => {
+    let go = () => {}
+    const gate = new Promise<void>((r) => { go = r })
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url, poolTimeout: 0.05,
+      fetch: async (u, i) => { await gate; return realFetch(u, i) },
+    })
+    // More calls than either default budget (100 short / 200 long), all held open past poolTimeout.
+    const calls = Array.from({ length: 130 }, () => c.sandboxes.get('sbx-1').then((s) => s.id, (e: unknown) => e))
+    await new Promise((r) => setTimeout(r, 120))
+    go()
+    expect((await Promise.all(calls)).filter((r) => r !== 'sbx-1')).toEqual([])
+  })
+
   it('short and long-running calls have separate budgets', async () => {
     const c = new SbBox({
       apiKey: KEY, baseUrl: mock.url, limits: { maxConnections: 1 }, longLimits: { maxConnections: 1 }, poolTimeout: 0.05, retries: 0, timeout: 0.5,
