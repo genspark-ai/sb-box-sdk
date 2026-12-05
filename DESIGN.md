@@ -17,7 +17,7 @@ backend code.
 
 ```
 client = Client(api_key=None, base_url=None, timeout=60, retries=3, user_agent_suffix=None,
-                default_headers=None, auth=None, limits=None, long_limits=None, pool_timeout=15)   # 0.2 (Python first)
+                default_headers=None, auth=None, limits=None, long_limits=None, pool_timeout=15)
 client.regions()                       -> Regions
 client.limits()                        -> Limits
 client.usage(days=30)                  -> Usage
@@ -59,6 +59,24 @@ Sandbox (handle bound to the client; refreshable):
   (WebSocket PTY: TypeScript, Go and Rust (`ws` feature) ship `pty.connectWs()`; Python documents the frame protocol and
    leaves it to the caller — no extra dependency in 0.1.)
 ```
+
+Per-language spelling of the 0.2 client options and additions (same behaviour everywhere):
+
+| | Python | TypeScript | Go | Rust |
+|---|---|---|---|---|
+| extra headers | `default_headers=` | `defaultHeaders` | `WithDefaultHeaders` | `default_headers(..)` |
+| per-request hook | `auth=` (`httpx.Auth`) | `onRequest` | `WithRequestHook` | `request_hook(..)` |
+| pool sizes | `limits=`, `long_limits=` | `limits`, `longLimits` | `WithPoolLimits`, `WithLongPoolLimits` | `limits(..)`, `long_limits(..)` |
+| pool wait (15 s) | `pool_timeout=` | `poolTimeout` | `WithPoolTimeout` | `pool_timeout(..)` |
+| own transport | `transport=`, `long_transport=` | `fetch`, `longFetch` | `WithHTTPClient`, `WithLongHTTPClient` | `http_client(..)`, `long_http_client(..)` |
+| per-call budget | `request_timeout=` | `requestTimeout` | `WithRequestTimeout` / `RequestTimeout` | `.with_request_timeout(..)` |
+| callback exec | `exec(on_stdout=, on_stderr=)` | `exec(cmd, {onStdout, onStderr})` | `ExecOptions.OnStdout/OnStderr` | `exec_with(..)` |
+| streamed write | `files.write(path, file \| iterator, size=)` | `files.write(path, stream, {size})` | `Files.WriteStream` | `write_stream`, `upload` |
+| streamed read | `files.read_stream`, `files.download` | `files.readStream`, `files.download` | `Files.ReadStream`, `Files.Download` | `read_stream`, `download` |
+| disk / template | `grow_disk`, `migrate` | `growDisk`, `migrate` | `GrowDisk`, `Migrate` | `grow_disk`, `migrate` |
+| new errors | `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError` | same names | `*PoolTimeoutError`, `*ResultUnknownError`, `*IncompleteWriteError` | `Error::PoolTimeout`, `ResultUnknown`, `IncompleteWrite` |
+
+A caller that supplies its own transport owns connection pooling for it.
 
 Errors: see `API.md` table — one base class `SbBoxError` with `status`, `code`, `message`, `detail`
 (raw parsed body), `retry_after`, `request_id` (the `x-request-id` header when present).

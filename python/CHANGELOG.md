@@ -12,7 +12,7 @@ Transport
 - `Client(pool_timeout=15)`: waiting for a free connection has its own budget and raises
   `PoolTimeoutError` (a `TransportError`); it used to inherit the request timeout. Not retried.
 - `Client(default_headers=…)` and `Client(auth=httpx.Auth)`.
-- `request_timeout=` on `create`, `resume`, `rollback`, `clone`, `reset` (was a fixed 120 s).
+- `request_timeout=` on `create`, `resume`, `rollback`, `clone`, `reset`, `migrate` (was a fixed 120 s).
 - `ResultUnknownError` (a `TransportError`) when the connection breaks after an `exec` /
   `exec_stream` / `run_code` request was sent.
 

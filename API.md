@@ -55,7 +55,7 @@ connection breaks after the request was sent (`exec`, `sse/exec`, `run-code`) su
 "result unknown" error: the command may have run.
 
 Connections: short calls and long-running calls (`exec`, `sse/exec`, `run-code`, file transfer,
-`commands/*/wait`, `commands/*/connect`, `pty/*/connect`) use separate pools; waiting for a free
+`commands/*/wait`, `commands/*/connect`, `pty/*/connect`, `ws/pty`) use separate pools; waiting for a free
 connection has its own budget (default 15 s) and its own error.
 
 ## Endpoints
