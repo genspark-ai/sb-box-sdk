@@ -124,6 +124,51 @@ export interface CreateSandboxOptions {
   metadata?: Record<string, string>
   envVars?: Record<string, string>
   network?: NetworkOptions
+  /** Region where a template name is looked up (default: the account's default region). */
+  region?: string
+  /** Seconds this call may take (default 120). */
+  requestTimeout?: number
+}
+
+/** `requestTimeout` on the calls that start or restart a sandbox. */
+export interface RequestTimeoutOption {
+  /** Seconds each request of this call may take (default 120). */
+  requestTimeout?: number
+}
+
+/**
+ * Answer of `growDisk`: `applied` says what took effect (`diskSizeGB`: `host+guest` / `host` /
+ * `recorded`), `pending` what is still to come (`guest-resize` / `next-resume`; empty when
+ * done). `sandbox` is the updated record.
+ */
+export interface ResourceUpdate {
+  applied: Record<string, unknown>
+  pending: Record<string, unknown>
+  /** True when nothing is pending. */
+  done: boolean
+  sandbox?: SandboxInfo
+  raw: Record<string, unknown>
+}
+
+/**
+ * Answer of `migrate`: the templates involved and `changed`, the list of what differed. An
+ * empty list means nothing differed and the sandbox was not restarted.
+ */
+export interface Migration {
+  fromTemplateId?: string
+  toTemplateId?: string
+  changed: string[]
+  sandbox?: SandboxInfo
+  raw: Record<string, unknown>
+}
+
+/** Target of `migrate`: the template's id or its name, exactly one. */
+export interface MigrateOptions extends RequestTimeoutOption {
+  templateId?: string
+  /** Template name. */
+  template?: string
+  /** Seconds to keep retrying while the server answers 503 + Retry-After (default 120). */
+  timeout?: number
 }
 
 export interface SandboxVersion {
@@ -196,6 +241,14 @@ export interface ExecOptions {
   timeout?: number
 }
 
+/** Receives one output chunk; may return a promise, which is awaited before the next chunk. */
+export type OutputCallback = (data: string) => void | Promise<void>
+
+export interface OutputHandlers {
+  onStdout?: OutputCallback
+  onStderr?: OutputCallback
+}
+
 export interface CommandResult {
   stdout: string
   stderr: string
@@ -259,6 +312,41 @@ export interface ProcessInfo {
   pid: number
   sandboxId?: string
   [k: string]: unknown
+}
+
+/**
+ * What `files.write` accepts. A string is UTF-8 encoded; a `Blob`, a web `ReadableStream`, a
+ * Node `Readable` (it is an async iterable of `Buffer`s) and any (async) iterable of byte
+ * chunks are streamed, never loaded whole.
+ */
+export type WriteData =
+  | Uint8Array | string | Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>
+
+export interface WriteOptions {
+  user?: string
+  /** Byte count of a streamed source, when you know it: sent as `Content-Length` and checked against what was stored. */
+  size?: number
+  /** Seconds the transfer may take (default 600). */
+  timeout?: number
+}
+
+export interface ReadStreamOptions {
+  user?: string
+  /** Seconds the transfer may take (default 600). */
+  timeout?: number
+}
+
+export interface WriteManyOptions {
+  user?: string
+  /** Writes in flight at once (default 4). */
+  concurrency?: number
+}
+
+/** A Node `Writable` (or anything shaped like one), as accepted by `files.download`. */
+export interface WritableLike {
+  write(chunk: Uint8Array): boolean
+  once(event: string, listener: (...args: any[]) => void): unknown // eslint-disable-line @typescript-eslint/no-explicit-any
+  removeListener(event: string, listener: (...args: any[]) => void): unknown // eslint-disable-line @typescript-eslint/no-explicit-any
 }
 
 export interface FileEntry {

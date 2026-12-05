@@ -26,6 +26,10 @@ export interface MockState {
   killed: Set<string>
   /** `from_seq` query of the last background-command connect (null = none). */
   connectFromSeq: string | null
+  /** 503 + Retry-After answers left before `migrate` succeeds. */
+  migrateRetries: number
+  /** When set, `POST files/stream` reports this byte count instead of the real one. */
+  writtenOverride: number | null
 }
 
 function sandboxRecord(id: string, state = 'running') {
@@ -56,7 +60,7 @@ function sse(res: http.ServerResponse, events: Array<[string, unknown, string?]>
 export async function startMock(): Promise<{ url: string; state: MockState; close: () => Promise<void> }> {
   const state: MockState = {
     requests: [], freezeMode: '200', freezePolls: 0, cloneRetries: 0, flakyGets: 0, hangs: [], connectFromSeq: null,
-    buildPolls: 2, buildOutcome: 'ready', files: new Map(), killed: new Set(),
+    buildPolls: 2, buildOutcome: 'ready', files: new Map(), killed: new Set(), migrateRetries: 0, writtenOverride: null,
   }
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -175,6 +179,17 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
   }
   if (rest === '/timeout') return send(res, 200, { status: 'ok' })
   if (rest === '/reset') return send(res, 200, sandboxRecord(id))
+  if (rest === '/resources' && m === 'PATCH') {
+    if (j.apply === 'later') {
+      return send(res, 200, { sandbox: { ...sandboxRecord(id), pendingResources: { diskSizeGB: j.diskSizeGB } }, applied: { diskSizeGB: 'recorded' }, pending: { diskSizeGB: 'guest-resize' } })
+    }
+    return send(res, 200, { sandbox: { ...sandboxRecord(id), diskSizeGB: j.diskSizeGB }, applied: { diskSizeGB: 'host+guest' }, pending: {} })
+  }
+  if (rest === '/migrate') {
+    if (st.migrateRetries > 0) { st.migrateRetries--; return send(res, 503, { detail: 'storage busy' }, { 'retry-after': '0' }) }
+    const to = (j.templateId as string | undefined) ?? 'tpl-by-name'
+    return send(res, 200, { sandbox: { ...sandboxRecord(id), templateId: to, cpuCount: 4 }, migration: { fromTemplateId: 'tpl-base', toTemplateId: to, changed: ['guestImage', 'cpuCount'] } })
+  }
   if (rest === '/metrics') return send(res, 200, [{ timestamp: 't', timestampUnix: 1, cpuCount: 1, cpuUsedPct: 2.5, memUsed: 1, memTotal: 2, diskUsed: 3, diskTotal: 4 }])
   const sg = rest.match(/^\/grants(?:\/([^/]+))?$/)
   if (sg) {
@@ -185,6 +200,7 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
 
   if (rest === '/exec') {
     const cmd = j.command as string[]
+    if (cmd.includes('drop')) return void res.destroy() // the connection breaks after the request was read
     if (cmd.includes('sleep')) return send(res, 408, { error: 'command timed out', stage: 'timeout', killed: true, sandbox_id: id })
     if (cmd.includes('fail')) return send(res, 200, { stdout: '', stderr: 'boom\n', exitCode: 3 })
     return send(res, 200, { stdout: cmd.join(' ') + '\n', stderr: '', exitCode: 0 })
@@ -192,6 +208,13 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
   if (rest === '/sse/exec') {
     const cmd = j.command as string[]
     if (cmd.includes('sleep')) return sse(res, [['execId', { execId: 'e1' }], ['error', { error: 'timed out', stage: 'timeout' }]])
+    if (cmd.includes('agent')) return sse(res, [['execId', { execId: 'e1' }], ['error', { error: 'agent gone', stage: 'exec' }]])
+    if (cmd.includes('noexit')) return sse(res, [['execId', { execId: 'e1' }], ['stdout', { data: 'a' }, '1']])
+    if (cmd.includes('drop')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('event: stdout\ndata: {"data":"partial"}\n\n', () => res.destroy())
+      return
+    }
     return sse(res, [['execId', { execId: 'e1' }], ['stdout', { data: 'hello\n' }, '1'], ['stderr', { data: 'warn\n' }, '2'], ['stdout', { data: 'multi\nline' }, '3'], ['exit', { exitCode: 2 }]])
   }
   if (rest === '/run-code') {
@@ -215,7 +238,7 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
 
   if (rest === '/files/stream') {
     const path = req.query.get('path') ?? ''
-    if (m === 'POST') { st.files.set(path, req.body); return send(res, 200, { written: req.body.length }) }
+    if (m === 'POST') { st.files.set(path, req.body); return send(res, 200, { written: st.writtenOverride ?? req.body.length }) }
     const f = st.files.get(path)
     if (!f) return send(res, 404, { detail: 'file not found' })
     res.writeHead(200, { 'content-type': 'application/octet-stream' })

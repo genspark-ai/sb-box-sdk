@@ -1,10 +1,10 @@
 import { SbBoxError } from './errors.js'
-import { DEFAULT_BASE_URL, ensureStringMap, Http, SDK_VERSION } from './http.js'
+import { DEFAULT_BASE_URL, ensureStringMap, Http, SDK_VERSION, type OutgoingRequest, type PoolLimits } from './http.js'
 import { Sandbox } from './sandbox.js'
 import { Templates } from './templates.js'
 import type {
-  CreateSandboxOptions, Grant, GrantOptions, Limits, ListState, MetricPoint, Regions, SandboxInfo,
-  SandboxSummary, Usage, WaitOptions,
+  CreateSandboxOptions, Grant, GrantOptions, Limits, ListState, MetricPoint, MigrateOptions, Migration, Regions,
+  RequestTimeoutOption, ResourceUpdate, SandboxInfo, SandboxSummary, Usage, WaitOptions,
 } from './types.js'
 
 export interface SbBoxOptions {
@@ -20,6 +20,28 @@ export interface SbBoxOptions {
   userAgentSuffix?: string
   /** Custom fetch (tests, proxies). */
   fetch?: typeof fetch
+  /**
+   * Custom fetch for the long-running calls (`exec`, `execStream`, `runCode`, file transfer,
+   * background-command `wait` / `connect`, `pty` `connect`). Defaults to `fetch`.
+   */
+  longFetch?: typeof fetch
+  /** Added to every request. May not set `X-Api-Key` or `User-Agent`. */
+  defaultHeaders?: Record<string, string>
+  /**
+   * Called before every request, and before each retry of it, with the method, the URL and the
+   * headers about to be sent; change `req.headers` to sign the request or refresh a credential.
+   * May be async. An error thrown here fails the call as it is.
+   */
+  onRequest?: (req: OutgoingRequest) => void | Promise<void>
+  /** Short calls in flight at once (`maxConnections`, default 100). */
+  limits?: PoolLimits
+  /** Long-running calls in flight at once (`maxConnections`, default 200). */
+  longLimits?: PoolLimits
+  /**
+   * Seconds a request may wait for a free slot before it fails with `PoolTimeoutError`
+   * (default 15); `null` waits without limit.
+   */
+  poolTimeout?: number | null
 }
 
 function env(name: string): string | undefined {
@@ -41,7 +63,8 @@ export class Sandboxes {
     const ev = ensureStringMap('envVars', opts.envVars)
     if (ev) json.envVars = ev
     if (opts.network) json.network = opts.network
-    const info = await this.http.request<SandboxInfo>('/sandboxes', { method: 'POST', json, timeout: 120 })
+    if (opts.region) json.region = opts.region
+    const info = await this.http.request<SandboxInfo>('/sandboxes', { method: 'POST', json, timeout: opts.requestTimeout ?? 120 })
     return new Sandbox(this.http, info)
   }
 
@@ -71,11 +94,13 @@ export class Sandboxes {
 
   async kill(sandboxId: string): Promise<void> { return this.handle(sandboxId).kill() }
   async freeze(sandboxId: string, opts: { wait?: boolean } & WaitOptions = {}): Promise<Sandbox> { return this.handle(sandboxId).freeze(opts) }
-  async resume(sandboxId: string, opts: { timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).resume(opts) }
-  async rollback(sandboxId: string, opts: { version?: number; timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).rollback(opts) }
-  async clone(sandboxId: string, opts: { version?: number; metadata?: Record<string, string>; timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).clone(opts) }
+  async resume(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).resume(opts) }
+  async rollback(sandboxId: string, opts: { version?: number; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).rollback(opts) }
+  async clone(sandboxId: string, opts: { version?: number; metadata?: Record<string, string>; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).clone(opts) }
   async setTimeout(sandboxId: string, seconds: number): Promise<void> { return this.handle(sandboxId).setTimeout(seconds) }
-  async reset(sandboxId: string, opts: { timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).reset(opts) }
+  async reset(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).reset(opts) }
+  async growDisk(sandboxId: string, diskSizeGB: number, opts: { apply?: 'now' | 'later' } = {}): Promise<ResourceUpdate> { return this.handle(sandboxId).growDisk(diskSizeGB, opts) }
+  async migrate(sandboxId: string, opts: MigrateOptions): Promise<Migration> { return this.handle(sandboxId).migrate(opts) }
   async metrics(sandboxId: string, opts: { start?: number; end?: number } = {}): Promise<MetricPoint[]> { return this.handle(sandboxId).metrics(opts) }
   async grant(sandboxId: string, userId: string, opts: GrantOptions = {}): Promise<Grant> { return this.handle(sandboxId).grant(userId, opts) }
   async grants(sandboxId: string): Promise<Grant[]> { return this.handle(sandboxId).grants() }
@@ -102,6 +127,8 @@ export class SbBox {
     const ua = `sbbox-typescript-sdk/${SDK_VERSION} (+https://www.genspark.ai/sb-box/docs)` + (opts.userAgentSuffix ? ` ${opts.userAgentSuffix}` : '')
     this.http = new Http({
       apiKey, baseUrl: this.baseUrl, timeout: opts.timeout ?? 60, retries: opts.retries ?? 3, userAgent: ua, fetch: f,
+      longFetch: opts.longFetch, defaultHeaders: opts.defaultHeaders, onRequest: opts.onRequest,
+      limits: opts.limits, longLimits: opts.longLimits, poolTimeout: opts.poolTimeout,
     })
     this.templates = new Templates(this.http)
     this.sandboxes = new Sandboxes(this.http)
