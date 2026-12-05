@@ -49,11 +49,11 @@ Get an API key from the Genspark console and keep it in `SBBOX_API_KEY`. Full gu
 
 | | |
 |---|---|
-| **Sandboxes** | `client.sandboxes.create(template="base", timeout=None, on_timeout="freeze"\|"kill", metadata=…, env_vars=…, network=…)`, `.list(state=…)`, `.get(id)`, `.shared()` |
-| **Lifecycle** | `sb.freeze(wait=True)`, `sb.resume()`, `sb.rollback(version=0)`, `sb.clone()`, `sb.reset()`, `sb.set_timeout(seconds)`, `sb.kill()`, `sb.refresh()`, `sb.metrics()` |
-| **Commands** | `sb.exec(cmd, cwd=…, env=…, user=…, timeout=60)` → `CommandResult(stdout, stderr, exit_code)`; `sb.exec_stream(cmd)` yields `ExecEvent`s; `sb.commands.start(cmd)` → background handle with `.input() .close() .wait() .kill() .connect()` |
+| **Sandboxes** | `client.sandboxes.create(template="base", timeout=None, on_timeout="freeze"\|"kill", metadata=…, env_vars=…, network=…, region=…)`, `.list(state=…)`, `.get(id)`, `.shared()` |
+| **Lifecycle** | `sb.freeze(wait=True)`, `sb.resume()`, `sb.rollback(version=0)`, `sb.clone()`, `sb.reset()`, `sb.set_timeout(seconds)`, `sb.kill()`, `sb.refresh()`, `sb.metrics()`; `sb.grow_disk(disk_size_gb)` → `ResourceUpdate(applied, pending)`; `sb.migrate(template_id)` → `Migration(changed)` (keeps the disk, cold boot) |
+| **Commands** | `sb.exec(cmd, cwd=…, env=…, user=…, timeout=60)` → `CommandResult(stdout, stderr, exit_code)`; `sb.exec_stream(cmd)` yields `ExecEvent`s; `sb.commands.start(cmd)` → background handle with `.input() .close() .wait() .kill() .connect()`; `sb.exec(cmd, on_stdout=…, on_stderr=…)` streams the output to callbacks and still returns the full result; `sb.commands.start(cmd).result()` follows a background command to its end |
 | **Code** | `sb.run_code(code, language="python", context_id=…)` → `CodeResult(stdout, stderr, error, results)`; `result.text` is the main result |
-| **Files** | `sb.files.write(path, bytes\|str)`, `.read(path)` → bytes, `.read_text(path)`, `.list(path)` |
+| **Files** | `sb.files.write(path, bytes\|str\|open file\|iterator of chunks, size=…)`, `.write_many({path: data})`, `.read(path)` → bytes, `.read_text(path)`, `.read_stream(path)` → chunks, `.download(path, dest)`, `.list(path)` |
 | **PTY** | `sb.pty.open(rows=24, cols=80)` → `.input() .resize() .kill() .connect()` (yields `PtyEvent`s) |
 | **Templates** | `client.templates.build(image=… \| dockerfile=…, cpu_count=1, memory_mb=2048, disk_size_gb=20)` then `client.templates.wait_ready(id)`; `.list() .shared() .get() .delete()` |
 | **Sharing** | `sb.grant(user_id, perm="read"\|"write")`, `.grants()`, `.revoke(user_id)` — same on templates |
@@ -97,6 +97,9 @@ Every error derives from `sbbox.SbBoxError` and carries `status`, `code`, `messa
 | `MemoryExpiredError` (428) | the frozen memory image expired — call `sb.reset()` |
 | `DiskLostError` (410) | the disk is gone — branch on `.recovery`: after `resume` it is `["reset","recreate"]` (never frozen); after `reset` it is `["resume","rollback","recreate"]` (`sb.rollback(0)` restores the newest save point); otherwise create a new sandbox |
 | `InterpreterUnavailableError` / `InterpreterStartFailedError` | `run_code` on an image without the interpreter |
+| `ResultUnknownError` | the connection broke after an `exec` / `run_code` request was sent: the command may have run. A `TransportError` subclass; these calls are never retried for you |
+| `PoolTimeoutError` | no free connection within `pool_timeout`; nothing was sent. A `TransportError` subclass |
+| `IncompleteWriteError` | `files.write` stored a different number of bytes than were sent (`.expected`, `.written`) |
 | `ValidationError` (400/422), `ConflictError` (409), `ServerError` (5xx), `TransportError` | the usual |
 | `TemplateBuildError`, `WaitTimeout` | raised by the client-side waits |
 
@@ -110,6 +113,55 @@ API keys are redacted from every error message.
 | Base URL | `Client(base_url=…)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | Request timeout | `Client(timeout=60)` | — | 60 s (`exec`/`run_code` use their own timeout + 30 s) |
 | Retries | `Client(retries=3)` | — | reads and idempotent lifecycle calls retry on 502/503/504 and connection errors; `create`, `exec`, `run_code`, file writes never retry |
+| Extra headers | `Client(default_headers={…})` | — | added to every request (not `X-Api-Key` / `User-Agent`) |
+| Auth hook | `Client(auth=httpx.Auth)` | — | runs on every request, e.g. to refresh a credential |
+| Connection pools | `Client(limits=…, long_limits=…)` (`httpx.Limits`) | — | 100 connections for short calls, 200 for long-running ones |
+| Pool wait | `Client(pool_timeout=15)` | — | 15 s to get a free connection, then `PoolTimeoutError` |
+| Per-call budget | `create / resume / rollback / clone / reset / migrate (request_timeout=…)` | — | 120 s |
+
+### Running many sandboxes from one process
+
+Use one client for the whole process (it is safe to share) and size its pools for your
+concurrency. Short calls (`get`, `set_timeout`, `kill`, …) and long-running calls (`exec`,
+`exec_stream`, `run_code`, file transfer, `commands.*.wait/connect`, `pty.connect`) use two
+separate pools, so a burst of long commands cannot make the short calls queue:
+
+```python
+import httpx, sbbox
+
+client = sbbox.AsyncClient(
+    limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
+    long_limits=httpx.Limits(max_connections=500, max_keepalive_connections=50),
+    pool_timeout=15,
+)
+```
+
+A long-running call holds one connection for as long as the command or stream lasts, so
+`long_limits.max_connections` is the number of commands, streams and transfers that can be in
+flight at once. `transport=` / `long_transport=` replace the pools with your own.
+
+### Large files
+
+```python
+with open("dataset.tar", "rb") as f:
+    sb.files.write("/data/dataset.tar", f)  # streamed; length checked
+sb.files.download("/data/out.parquet", "out.parquet")  # streamed to disk
+for chunk in sb.files.read_stream("/var/log/app.log"):
+    ...
+```
+
+An iterator of chunks is sent with chunked transfer encoding unless you pass `size=`; pass it
+when you know it, so the write is checked against what the sandbox stored.
+
+### Things worth knowing
+
+- **A frozen sandbox wakes on use.** The first `exec`, file, terminal or port request resumes a
+  frozen sandbox by itself (that call takes a few seconds longer); you rarely call `resume`.
+- **`set_timeout(seconds)` sets the lifetime from now**, whether that is later or earlier than
+  the current deadline; `0` clears the deadline. To only ever extend, compare with
+  `sb.refresh().timeout_at` first.
+- **`exec` is never retried.** On `ResultUnknownError`, look at the sandbox before running the
+  command again.
 
 ## License
 

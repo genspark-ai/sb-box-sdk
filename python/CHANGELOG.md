@@ -1,7 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — unreleased
 
+For services that drive many sandboxes from one process, plus guide parity
+([#1](https://github.com/genspark-ai/sb-box-sdk/issues/1)). No breaking changes.
+
+Transport
+- Two connection pools: short calls and long-running calls (`exec`, `exec_stream`, `run_code`,
+  file transfer, `commands.*.wait/connect`, `pty.connect`) no longer share one. Sized with
+  `Client(limits=…, long_limits=…)`; `long_transport=` next to `transport=`.
+- `Client(pool_timeout=15)`: waiting for a free connection has its own budget and raises
+  `PoolTimeoutError` (a `TransportError`); it used to inherit the request timeout. Not retried.
+- `Client(default_headers=…)` and `Client(auth=httpx.Auth)`.
+- `request_timeout=` on `create`, `resume`, `rollback`, `clone`, `reset` (was a fixed 120 s).
+- `ResultUnknownError` (a `TransportError`) when the connection breaks after an `exec` /
+  `exec_stream` / `run_code` request was sent.
+
+Files
+- `files.write` also takes an open binary file or an (async) iterator of chunks, streamed;
+  `size=`; the stored byte count is checked (`IncompleteWriteError`).
+- `files.read_stream(path)`, `files.download(path, dest)`, `files.write_many(...)`.
+
+Endpoints
+- `sandbox.grow_disk(disk_size_gb, apply=…)` (`PATCH /sandboxes/{id}/resources`) → `ResourceUpdate`.
+- `sandbox.migrate(template_id | template=…)` (`POST /sandboxes/{id}/migrate`) → `Migration`.
+- `sandboxes.create(region=…)`.
+
+Commands
+- `sandbox.exec(cmd, on_stdout=…, on_stderr=…)`: streamed to callbacks (sync or async in the
+  async client), same `CommandResult`.
+- `BackgroundCommand.result()` → `CommandResult`; `.stdout` / `.stderr` hold what `connect()` saw.
+
+Other
 - Package classifier: `Development Status :: 5 - Production/Stable` (was Beta).
 
 ## 0.1.0 — 2026-11-06

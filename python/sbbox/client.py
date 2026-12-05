@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Optional
 
 import httpx
 
-from ._client import _AsyncHTTP, _Core, _SyncHTTP
+from ._client import DEFAULT_POOL_TIMEOUT, _AsyncHTTP, _Core, _SyncHTTP
 from .sandboxes import AsyncSandboxes, Sandboxes
 from .templates import AsyncTemplates, Templates
 from .types import Limits, Regions, Usage
@@ -17,6 +18,13 @@ class Client:
 
     ``api_key`` defaults to ``SBBOX_API_KEY`` / ``GSK_API_KEY``; ``base_url`` to ``SBBOX_BASE_URL``
     or the production API.
+
+    Connections: short calls and long-running calls (``exec``, streams, file transfer, ``wait``)
+    use two separate pools, sized by ``limits`` and ``long_limits`` (``httpx.Limits``). A request
+    waits at most ``pool_timeout`` seconds for a free connection, then raises
+    :class:`~sbbox.PoolTimeoutError`. ``default_headers`` are added to every request; ``auth`` is
+    an ``httpx.Auth`` run on every request (for example to refresh a credential). ``transport`` /
+    ``long_transport`` replace the pools altogether.
     """
 
     def __init__(
@@ -28,9 +36,30 @@ class Client:
         retries: int = 3,
         user_agent_suffix: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
+        long_transport: Optional[httpx.BaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        auth: Optional[httpx.Auth] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
-        self._core = _Core(api_key, base_url, timeout, retries, user_agent_suffix)
-        self._http = _SyncHTTP(self._core, transport)
+        self._core = _Core(
+            api_key,
+            base_url,
+            timeout,
+            retries,
+            user_agent_suffix,
+            default_headers=default_headers,
+            pool_timeout=pool_timeout,
+        )
+        self._http = _SyncHTTP(
+            self._core,
+            transport,
+            long_transport=long_transport,
+            limits=limits,
+            long_limits=long_limits,
+            auth=auth,
+        )
         self.sandboxes = Sandboxes(self._http)
         self.templates = Templates(self._http)
 
@@ -74,9 +103,30 @@ class AsyncClient:
         retries: int = 3,
         user_agent_suffix: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        long_transport: Optional[httpx.AsyncBaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        auth: Optional[httpx.Auth] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
-        self._core = _Core(api_key, base_url, timeout, retries, user_agent_suffix)
-        self._http = _AsyncHTTP(self._core, transport)
+        self._core = _Core(
+            api_key,
+            base_url,
+            timeout,
+            retries,
+            user_agent_suffix,
+            default_headers=default_headers,
+            pool_timeout=pool_timeout,
+        )
+        self._http = _AsyncHTTP(
+            self._core,
+            transport,
+            long_transport=long_transport,
+            limits=limits,
+            long_limits=long_limits,
+            auth=auth,
+        )
         self.sandboxes = AsyncSandboxes(self._http)
         self.templates = AsyncTemplates(self._http)
 

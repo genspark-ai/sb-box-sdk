@@ -16,7 +16,8 @@ backend code.
 ## Surface (identical shape; idiomatic casing per language)
 
 ```
-client = Client(api_key=None, base_url=None, timeout=60, retries=3, user_agent_suffix=None)
+client = Client(api_key=None, base_url=None, timeout=60, retries=3, user_agent_suffix=None,
+                default_headers=None, auth=None, limits=None, long_limits=None, pool_timeout=15)   # 0.2 (Python first)
 client.regions()                       -> Regions
 client.limits()                        -> Limits
 client.usage(days=30)                  -> Usage
@@ -25,7 +26,7 @@ client.templates.wait_ready(id, timeout=600, interval=5) -> Template
 client.templates.list() / shared() / get(id) / delete(id)
 client.templates.grant(id, user_id, perm="read", expires_at=None, reason=None) / grants(id) / revoke(id, user_id)
 client.sandboxes.create(template="base"|None, template_id=None, timeout=None, on_timeout="freeze",
-                        metadata=None, env_vars=None, network=None) -> Sandbox
+                        metadata=None, env_vars=None, network=None, region=None, request_timeout=None) -> Sandbox
 client.sandboxes.list(state=None) -> [SandboxSummary]      # state: str | list[str]
 client.sandboxes.shared() -> [Sandbox]
 client.sandboxes.get(id) -> Sandbox                          # also client.sandboxes.connect(id) alias
@@ -38,15 +39,20 @@ Sandbox (handle bound to the client; refreshable):
   .id .state .template_id .region .port_url(port) .metadata .versions .created_at .frozen_at .timeout_at
   .refresh() .kill() .freeze(wait=True) .resume(timeout=None) .rollback(version=0) .clone(version=0, metadata=None)
   .set_timeout(seconds) .reset() .metrics(start=None, end=None)
+  .grow_disk(disk_size_gb, apply=None) -> ResourceUpdate(applied, pending) ; .migrate(template_id=None, template=None) -> Migration(changed)
+  .exec(..., on_stdout=None, on_stderr=None)   # streamed to callbacks, same CommandResult
   .exec(command: list[str] | str, cwd=None, env=None, user=None, timeout=60) -> CommandResult(stdout, stderr, exit_code)
       # a str command runs as ["/bin/sh", "-c", str]
   .exec_stream(...) -> iterator of ExecEvent(kind: "stdout"|"stderr"|"exit"|"error", data, exit_code, exec_id)
   .run_code(code, language="python", context_id=None, env=None, timeout=60, images="base64") -> CodeResult
   .commands.start(command, cwd=None, env=None, user=None) -> BackgroundCommand(exec_id, pid)
       BackgroundCommand: .input(data) .close() .wait() -> int .kill(signal=9) .connect() -> ExecEvent iterator
+                         .result(on_stdout=None, on_stderr=None) -> CommandResult
   .commands.list() / .kill(pid, signal=9) / .send_stdin(pid, data)
   .files.write(path, data: bytes | str, user=None) -> int
   .files.read(path, user=None) -> bytes ; .files.read_text(path, encoding="utf-8", user=None)
+  .files.write also takes an open file / iterator of chunks (size=None) ; .files.write_many(files)
+  .files.read_stream(path) -> chunks ; .files.download(path, dest) -> int
   .files.list(path="/", user=None) -> [FileEntry(name, path, is_dir, size)]
   .pty.open(command=None, rows=24, cols=80, cwd=None, env=None) -> Pty(exec_id, pid)
       Pty: .input(bytes|str) .resize(rows, cols) .kill() .connect() -> iterator of PtyEvent(data | exit_code)
@@ -64,6 +70,8 @@ Behaviour rules (all three):
 - Timeouts: per-request default 60 s; `exec`/`run_code` requests use `timeout + 30 s`; `create`/`clone`/
   `resume` use 120 s; `wait` calls use their own deadline.
 - Retries exactly as in `API.md`; never retry non-idempotent calls.
+- Two connection pools (short calls / long-running calls) and a bounded pool wait — see `API.md`,
+  "Connections". Errors: `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError`.
 - Redact `gsk-[A-Za-z0-9._-]+` in every error message and log line.
 - No telemetry, no global state, no implicit `print`.
 
