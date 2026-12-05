@@ -31,6 +31,16 @@ impl WsPty {
             reqwest::header::USER_AGENT,
             t.user_agent.parse().map_err(Error::transport)?,
         );
+        for (name, value) in &t.headers {
+            if !req.headers().contains_key(name.as_str()) {
+                req.headers_mut().insert(
+                    name.as_str()
+                        .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
+                        .map_err(Error::transport)?,
+                    value.as_bytes().try_into().map_err(Error::transport)?,
+                );
+            }
+        }
         let (ws, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(Error::transport)?;

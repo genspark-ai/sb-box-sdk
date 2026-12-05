@@ -1,8 +1,9 @@
 //! The [`Sandbox`] handle: commands, code, files and PTY on one sandbox.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,10 +13,10 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::sandboxes::Sandboxes;
 use crate::sse::{events, SseEvent};
-use crate::transport::{Retry, Transport};
+use crate::transport::{Call, Prepared, Retry, Transport, NO_DEADLINE};
 use crate::types::{
-    CodeResult, CommandResult, ExecEvent, ExecOptions, FileEntry, MetricPoint, ProcessInfo,
-    PtyOptions, RunCodeOptions, SandboxInfo,
+    CodeResult, CommandResult, DiskApply, ExecEvent, ExecOptions, FileEntry, MetricPoint,
+    MigrateTarget, Migration, ProcessInfo, PtyOptions, ResourceUpdate, RunCodeOptions, SandboxInfo,
 };
 
 /// Boxed event stream returned by streaming calls.
@@ -23,12 +24,21 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<ExecEvent>> + Send>>;
 /// [`EventStream`] items paired with the server sequence id of output chunks
 /// (see `BackgroundCommand::connect_with_seq`).
 pub type SeqEventStream = Pin<Box<dyn Stream<Item = Result<(Option<u64>, ExecEvent)>> + Send>>;
+/// Boxed stream of file chunks returned by [`Files::read_stream`].
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
+/// Request timeout of an in-memory file transfer.
+const FILE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Files written at once by [`Files::write_many`] unless told otherwise.
+const WRITE_MANY_CONCURRENCY: usize = 4;
 
 /// A handle to one sandbox. Obtained from `client.sandboxes().create/get`.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     t: Arc<Transport>,
     info: SandboxInfo,
+    /// Request timeout of the boot calls, when overridden.
+    boot: Option<Duration>,
 }
 
 /// Argument accepted by [`Sandbox::exec`]: a `&str` runs via `/bin/sh -c`, a slice is argv.
@@ -114,19 +124,48 @@ fn seq_of(ev: &SseEvent) -> Option<u64> {
     ev.id.as_deref().and_then(|s| s.parse().ok())
 }
 
-fn event_stream(resp: reqwest::Response) -> EventStream {
-    Box::pin(
-        events(resp.bytes_stream()).try_filter_map(|ev| std::future::ready(Ok(to_exec_event(ev)))),
-    )
+/// The response as an event stream. With `unknown` (a call with side effects that is never
+/// retried), a connection lost mid-stream is [`Error::ResultUnknown`].
+fn event_stream(prepared: Prepared, unknown: bool) -> EventStream {
+    let s = events(prepared.bytes_stream())
+        .try_filter_map(|ev| std::future::ready(Ok(to_exec_event(ev))));
+    if unknown {
+        Box::pin(s.map_err(Error::into_result_unknown))
+    } else {
+        Box::pin(s)
+    }
+}
+
+/// The error an `error` event of a streamed command stands for.
+fn stream_failure(message: String, stage: Option<String>) -> Error {
+    if stage.as_deref() == Some("timeout") {
+        let body = json!({ "error": message, "stage": "timeout" }).to_string();
+        return Error::from_response(408, &body, None, None);
+    }
+    Error::Command {
+        message: crate::error::redact(&message),
+        stage,
+    }
 }
 
 impl Sandbox {
-    pub(crate) fn new(t: Arc<Transport>, info: SandboxInfo) -> Self {
-        Self { t, info }
+    pub(crate) fn new(t: Arc<Transport>, info: SandboxInfo, boot: Option<Duration>) -> Self {
+        Self { t, info, boot }
     }
 
     fn svc(&self) -> Sandboxes {
-        Sandboxes { t: self.t.clone() }
+        Sandboxes {
+            t: self.t.clone(),
+            boot: self.boot,
+        }
+    }
+
+    /// The same handle with `timeout` as the request timeout of the calls that boot the
+    /// sandbox — `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate` — instead of the
+    /// default 120 s.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.boot = Some(timeout);
+        self
     }
     fn p(&self, suffix: &str) -> String {
         format!("sandboxes/{}/{suffix}", self.info.id)
@@ -198,11 +237,39 @@ impl Sandbox {
     pub async fn metrics(&self, start: Option<i64>, end: Option<i64>) -> Result<Vec<MetricPoint>> {
         self.svc().metrics(&self.info.id, start, end).await
     }
+    /// Grow the disk to `disk_size_gb` GB (see [`Sandboxes::grow_disk`]). The handle takes the
+    /// record from the answer.
+    pub async fn grow_disk(
+        &mut self,
+        disk_size_gb: u32,
+        apply: Option<DiskApply>,
+    ) -> Result<ResourceUpdate> {
+        let out = self
+            .svc()
+            .grow_disk(&self.info.id, disk_size_gb, apply)
+            .await?;
+        if let Some(info) = &out.sandbox {
+            self.info = info.clone();
+        }
+        Ok(out)
+    }
+    /// Move the sandbox onto another template, keeping its disk (see [`Sandboxes::migrate`]).
+    /// The handle takes the record from the answer.
+    pub async fn migrate(&mut self, target: &MigrateTarget) -> Result<Migration> {
+        let out = self.svc().migrate(&self.info.id, target).await?;
+        if let Some(info) = &out.sandbox {
+            self.info = info.clone();
+        }
+        Ok(out)
+    }
 
     // ------------------------------------------------------------ commands
 
     /// Run a command and wait. A non-zero exit code is returned, not raised;
     /// only a timeout raises ([`Error::CommandTimeout`]).
+    ///
+    /// Never retried. A connection lost after the request was sent is
+    /// [`Error::ResultUnknown`]: the command may have run.
     pub async fn exec<'a>(
         &self,
         cmd: impl Into<Command<'a>>,
@@ -211,11 +278,17 @@ impl Sandbox {
         let body = exec_body(&cmd.into(), opts, true);
         let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
         self.t
-            .post(&self.p("exec"), &body, Retry::Never, timeout)
+            .json_with(
+                reqwest::Method::POST,
+                &self.p("exec"),
+                Some(&body),
+                Call::long(Retry::Never, timeout).result_unknown(),
+            )
             .await
     }
 
-    /// Run a command and stream its output as [`ExecEvent`]s.
+    /// Run a command and stream its output as [`ExecEvent`]s. A connection lost after the
+    /// request was sent (before or in the middle of the stream) is [`Error::ResultUnknown`].
     pub async fn exec_stream<'a>(
         &self,
         cmd: impl Into<Command<'a>>,
@@ -226,18 +299,66 @@ impl Sandbox {
         let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
         let prepared = self
             .t
-            .execute(Retry::Never, timeout, || {
-                self.t
-                    .builder(reqwest::Method::POST, &self.p("sse/exec"), timeout)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .body(body.clone())
-            })
+            .execute(
+                Call::long(Retry::Never, timeout).result_unknown(),
+                reqwest::Method::POST,
+                &self.p("sse/exec"),
+                |rb| {
+                    rb.header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .header(reqwest::header::ACCEPT, "text/event-stream")
+                        .body(body.clone())
+                },
+            )
             .await?;
-        Ok(event_stream(prepared.response))
+        Ok(event_stream(prepared, true))
     }
 
-    /// Run code in the stateful interpreter (public base template).
+    /// Run a command, handing its output to `on_stdout` / `on_stderr` chunk by chunk as it is
+    /// produced, and return the same [`CommandResult`] as [`exec`](Self::exec) (the full
+    /// stdout / stderr and the exit code). Pass `|_| {}` for a stream you do not follow.
+    ///
+    /// A timeout is [`Error::CommandTimeout`], any other failure the command stream reports
+    /// is [`Error::Command`], and a stream that ends without an exit status is
+    /// [`Error::ResultUnknown`].
+    pub async fn exec_with<'a>(
+        &self,
+        cmd: impl Into<Command<'a>>,
+        opts: &ExecOptions,
+        mut on_stdout: impl FnMut(&str),
+        mut on_stderr: impl FnMut(&str),
+    ) -> Result<CommandResult> {
+        let mut events = self.exec_stream(cmd, opts).await?;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        while let Some(ev) = events.next().await {
+            match ev? {
+                ExecEvent::Stdout(d) => {
+                    on_stdout(&d);
+                    stdout.push_str(&d);
+                }
+                ExecEvent::Stderr(d) => {
+                    on_stderr(&d);
+                    stderr.push_str(&d);
+                }
+                ExecEvent::Exit { exit_code } => {
+                    return Ok(CommandResult {
+                        stdout,
+                        stderr,
+                        exit_code,
+                        extra: Default::default(),
+                    })
+                }
+                ExecEvent::Error { message, stage } => return Err(stream_failure(message, stage)),
+                _ => {}
+            }
+        }
+        Err(Error::ResultUnknown(
+            "the command's output stream ended without an exit status".into(),
+        ))
+    }
+
+    /// Run code in the stateful interpreter (public base template). Never retried; a
+    /// connection lost after the request was sent is [`Error::ResultUnknown`].
     pub async fn run_code(&self, code: &str, opts: &RunCodeOptions) -> Result<CodeResult> {
         let mut b = json!({
             "code": code,
@@ -255,7 +376,12 @@ impl Sandbox {
         }
         let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
         self.t
-            .post(&self.p("run-code"), &b, Retry::Never, timeout)
+            .json_with(
+                reqwest::Method::POST,
+                &self.p("run-code"),
+                Some(&b),
+                Call::long(Retry::Never, timeout).result_unknown(),
+            )
             .await
     }
 
@@ -282,17 +408,20 @@ impl Sandbox {
             .await
     }
 
+    /// Open an SSE stream that lasts as long as the server keeps it (long pool).
+    async fn sse_open(&self, suffix: &str) -> Result<Prepared> {
+        self.t
+            .execute(
+                Call::long(Retry::Never, NO_DEADLINE),
+                reqwest::Method::GET,
+                &self.p(suffix),
+                |rb| rb.header(reqwest::header::ACCEPT, "text/event-stream"),
+            )
+            .await
+    }
+
     async fn sse_get(&self, suffix: &str) -> Result<EventStream> {
-        let timeout = Duration::from_secs(24 * 3600);
-        let prepared = self
-            .t
-            .execute(Retry::Never, timeout, || {
-                self.t
-                    .builder(reqwest::Method::GET, &self.p(suffix), timeout)
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-            })
-            .await?;
-        Ok(event_stream(prepared.response))
+        Ok(event_stream(self.sse_open(suffix).await?, false))
     }
 }
 
@@ -313,6 +442,7 @@ impl Commands<'_> {
         Ok(BackgroundCommand {
             sb: self.sb.clone(),
             info,
+            seen: Arc::default(),
         })
     }
     /// `GET commands`.
@@ -340,11 +470,19 @@ impl Commands<'_> {
     }
 }
 
-/// A running background command.
+/// Output of a background command seen so far by its `connect*` streams.
+#[derive(Debug, Default)]
+struct Seen {
+    stdout: String,
+    stderr: String,
+}
+
+/// A running background command. Clones share the output seen so far.
 #[derive(Debug, Clone)]
 pub struct BackgroundCommand {
     sb: Sandbox,
     info: ProcessInfo,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl BackgroundCommand {
@@ -373,17 +511,59 @@ impl BackgroundCommand {
             .await?;
         Ok(())
     }
+    /// Standard output seen so far by `connect*` / [`result`](Self::result) on this handle.
+    pub fn stdout(&self) -> String {
+        self.seen().stdout.clone()
+    }
+    /// Standard error seen so far by `connect*` / [`result`](Self::result) on this handle.
+    pub fn stderr(&self) -> String {
+        self.seen().stderr.clone()
+    }
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Follow the command to its end and return its output and exit code.
+    ///
+    /// Attaches to the output stream (handing each chunk to `on_stdout` / `on_stderr`; pass
+    /// `|_| {}` for a stream you do not follow), then asks for the exit status. Output
+    /// produced before this handle attached is only included while the server still holds it.
+    pub async fn result(
+        &self,
+        mut on_stdout: impl FnMut(&str),
+        mut on_stderr: impl FnMut(&str),
+    ) -> Result<CommandResult> {
+        match self.connect().await {
+            Ok(mut events) => {
+                while let Some(ev) = events.next().await {
+                    match ev? {
+                        ExecEvent::Stdout(d) => on_stdout(&d),
+                        ExecEvent::Stderr(d) => on_stderr(&d),
+                        _ => {}
+                    }
+                }
+            }
+            // The server already reaped the stream: there is nothing left to follow.
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e),
+        }
+        let exit_code = self.wait().await?;
+        Ok(CommandResult {
+            stdout: self.stdout(),
+            stderr: self.stderr(),
+            exit_code,
+            extra: Default::default(),
+        })
+    }
     /// Block until exit; returns the exit code.
     pub async fn wait(&self) -> Result<i32> {
-        let timeout = Duration::from_secs(24 * 3600);
         let v: Value = self
             .sb
             .t
-            .post(
+            .json_with(
+                reqwest::Method::POST,
                 &self.sb.p(&format!("commands/{}/wait", self.info.exec_id)),
-                &json!({}),
-                Retry::Never,
-                timeout,
+                Some(&json!({})),
+                Call::long(Retry::Never, NO_DEADLINE),
             )
             .await?;
         Ok(v.get("exitCode").and_then(Value::as_i64).unwrap_or(-1) as i32)
@@ -404,21 +584,16 @@ impl BackgroundCommand {
     /// [`ExecEvent::Error`] followed by [`ExecEvent::Done`]. Use
     /// [`connect_from`](Self::connect_from) to re-attach without replay.
     pub async fn connect(&self) -> Result<EventStream> {
-        self.sb
-            .sse_get(&format!("commands/{}/connect", self.info.exec_id))
-            .await
+        self.connect_from(0).await
     }
 
     /// [`connect`](Self::connect) re-attaching after `from_seq` (the last sequence id you
     /// processed, see [`connect_with_seq`](Self::connect_with_seq)); `0` starts from the
     /// beginning.
     pub async fn connect_from(&self, from_seq: u64) -> Result<EventStream> {
-        let suffix = if from_seq > 0 {
-            format!("commands/{}/connect?from_seq={from_seq}", self.info.exec_id)
-        } else {
-            format!("commands/{}/connect", self.info.exec_id)
-        };
-        self.sb.sse_get(&suffix).await
+        Ok(Box::pin(
+            self.connect_with_seq(from_seq).await?.map_ok(|(_, ev)| ev),
+        ))
     }
 
     /// Like [`connect_from`](Self::connect_from) but each item also carries the server
@@ -430,23 +605,30 @@ impl BackgroundCommand {
         } else {
             format!("commands/{}/connect", self.info.exec_id)
         };
-        let timeout = Duration::from_secs(24 * 3600);
-        let prepared = self
-            .sb
-            .t
-            .execute(Retry::Never, timeout, || {
-                self.sb
-                    .t
-                    .builder(reqwest::Method::GET, &self.sb.p(&suffix), timeout)
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-            })
-            .await?;
-        Ok(Box::pin(
-            events(prepared.response.bytes_stream()).try_filter_map(|ev| {
+        let prepared = self.sb.sse_open(&suffix).await?;
+        let seen = self.seen.clone();
+        Ok(Box::pin(events(prepared.bytes_stream()).try_filter_map(
+            move |ev| {
                 let seq = seq_of(&ev);
-                std::future::ready(Ok(to_exec_event(ev).map(|e| (seq, e))))
-            }),
-        ))
+                let ev = to_exec_event(ev);
+                match &ev {
+                    Some(ExecEvent::Stdout(d)) => {
+                        seen.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .stdout
+                            .push_str(d);
+                    }
+                    Some(ExecEvent::Stderr(d)) => {
+                        seen.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .stderr
+                            .push_str(d);
+                    }
+                    _ => {}
+                }
+                std::future::ready(Ok(ev.map(|e| (seq, e))))
+            },
+        )))
     }
 }
 
@@ -468,7 +650,63 @@ fn urlenc(s: &str) -> String {
 }
 
 impl Files<'_> {
-    /// Write raw bytes to `path`. Returns bytes written.
+    /// `POST files/stream` with `body`; `size` is what the sandbox must report as stored.
+    async fn put(
+        &self,
+        path: &str,
+        body: reqwest::Body,
+        size: Option<u64>,
+        user: Option<&str>,
+    ) -> Result<u64> {
+        let in_memory = body.as_bytes().map(|b| b.len() as u64);
+        if let (Some(have), Some(said)) = (in_memory, size) {
+            if have != said {
+                return Err(Error::Config(format!(
+                    "write to {path}: size={said} but the data is {have} bytes"
+                )));
+            }
+        }
+        let expected = in_memory.or(size);
+        let timeout = if in_memory.is_some() {
+            FILE_TIMEOUT
+        } else {
+            NO_DEADLINE
+        };
+        let suffix = format!("files/stream?{}", q(path, user));
+        let mut body = Some(body);
+        let prepared = self
+            .sb
+            .t
+            .execute(
+                Call::long(Retry::Never, timeout),
+                reqwest::Method::POST,
+                &self.sb.p(&suffix),
+                |mut rb| {
+                    rb = rb.header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+                    // A streamed body of known length goes out with Content-Length instead of
+                    // chunked transfer encoding (in-memory bodies carry their own).
+                    if let (None, Some(n)) = (in_memory, size) {
+                        rb = rb.header(reqwest::header::CONTENT_LENGTH, n);
+                    }
+                    // Never retried, so the body is taken exactly once.
+                    rb.body(body.take().unwrap_or_default())
+                },
+            )
+            .await?;
+        let v: Value = prepared.json().await?;
+        let written = v.get("written").and_then(Value::as_u64);
+        match (expected, written) {
+            (Some(expected), Some(written)) if expected != written => Err(Error::IncompleteWrite {
+                path: path.to_owned(),
+                expected,
+                written,
+            }),
+            _ => Ok(written.or(expected).unwrap_or(0)),
+        }
+    }
+
+    /// Write raw bytes to `path`. Returns bytes written; [`Error::IncompleteWrite`] when the
+    /// sandbox stored a different number of bytes than were sent.
     pub async fn write(
         &self,
         path: &str,
@@ -476,23 +714,7 @@ impl Files<'_> {
         user: Option<&str>,
     ) -> Result<u64> {
         let data: Bytes = data.into();
-        let timeout = Duration::from_secs(600);
-        let suffix = format!("files/stream?{}", q(path, user));
-        let prepared = self
-            .sb
-            .t
-            .execute(Retry::Never, timeout, || {
-                self.sb
-                    .t
-                    .builder(reqwest::Method::POST, &self.sb.p(&suffix), timeout)
-                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                    .body(data.clone())
-            })
-            .await?;
-        let v: Value = crate::transport::decode(prepared.response).await?;
-        Ok(v.get("written")
-            .and_then(Value::as_u64)
-            .unwrap_or(data.len() as u64))
+        self.put(path, data.into(), None, user).await
     }
 
     /// Write a UTF-8 string.
@@ -501,20 +723,85 @@ impl Files<'_> {
             .await
     }
 
+    /// Write a streamed body to `path` without holding it in memory: a `tokio::fs::File`, or
+    /// any chunk stream through `reqwest::Body::wrap_stream`. Returns bytes written.
+    ///
+    /// With `size` the body is sent with `Content-Length` and the count the sandbox stored is
+    /// checked against it ([`Error::IncompleteWrite`]); without it the body goes out with
+    /// chunked transfer encoding and there is nothing to compare. Pass it when you know it
+    /// ([`upload`](Self::upload) does so for a local file).
+    ///
+    /// ```no_run
+    /// # async fn demo(sb: sbbox::Sandbox) -> sbbox::Result<()> {
+    /// let file = tokio::fs::File::open("dataset.tar").await?;
+    /// let size = file.metadata().await?.len();
+    /// sb.files().write_stream("/data/dataset.tar", file, Some(size), None).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn write_stream(
+        &self,
+        path: &str,
+        body: impl Into<reqwest::Body>,
+        size: Option<u64>,
+        user: Option<&str>,
+    ) -> Result<u64> {
+        self.put(path, body.into(), size, user).await
+    }
+
+    /// Stream the local file `src` to `path` in the sandbox; its length is sent and checked.
+    /// Returns bytes written.
+    pub async fn upload(
+        &self,
+        path: &str,
+        src: impl AsRef<Path>,
+        user: Option<&str>,
+    ) -> Result<u64> {
+        let file = tokio::fs::File::open(src).await?;
+        let size = file.metadata().await?.len();
+        self.put(path, file.into(), Some(size), user).await
+    }
+
+    /// Write several files, `concurrency` at a time (default 4). Returns the bytes written
+    /// per file, in input order; the first failure ends the call.
+    pub async fn write_many<I, P, B>(
+        &self,
+        files: I,
+        user: Option<&str>,
+        concurrency: Option<usize>,
+    ) -> Result<Vec<u64>>
+    where
+        I: IntoIterator<Item = (P, B)>,
+        P: Into<String>,
+        B: Into<reqwest::Body>,
+    {
+        let files: Vec<(String, reqwest::Body)> = files
+            .into_iter()
+            .map(|(p, b)| (p.into(), b.into()))
+            .collect();
+        futures_util::stream::iter(files)
+            .map(|(path, body)| async move { self.put(&path, body, None, user).await })
+            .buffered(concurrency.unwrap_or(WRITE_MANY_CONCURRENCY).max(1))
+            .try_collect()
+            .await
+    }
+
+    async fn open(&self, path: &str, user: Option<&str>, timeout: Duration) -> Result<Prepared> {
+        let suffix = format!("files/stream?{}", q(path, user));
+        self.sb
+            .t
+            .execute(
+                Call::long(Retry::Idempotent, timeout),
+                reqwest::Method::GET,
+                &self.sb.p(&suffix),
+                |rb| rb,
+            )
+            .await
+    }
+
     /// Read `path` as bytes.
     pub async fn read(&self, path: &str, user: Option<&str>) -> Result<Bytes> {
-        let timeout = Duration::from_secs(600);
-        let suffix = format!("files/stream?{}", q(path, user));
-        let prepared = self
-            .sb
-            .t
-            .execute(Retry::Idempotent, timeout, || {
-                self.sb
-                    .t
-                    .builder(reqwest::Method::GET, &self.sb.p(&suffix), timeout)
-            })
-            .await?;
-        prepared.response.bytes().await.map_err(Error::transport)
+        let prepared = self.open(path, user, FILE_TIMEOUT).await?;
+        prepared.bytes().await.map_err(Error::transport)
     }
 
     /// Read `path` as UTF-8 text (lossy).
@@ -522,29 +809,33 @@ impl Files<'_> {
         Ok(String::from_utf8_lossy(&self.read(path, user).await?).into_owned())
     }
 
-    /// Stream `path` as a byte stream.
-    pub async fn read_stream(
+    /// Stream `path` in chunks, never holding the file in memory as a whole.
+    pub async fn read_stream(&self, path: &str, user: Option<&str>) -> Result<ByteStream> {
+        let prepared = self.open(path, user, NO_DEADLINE).await?;
+        Ok(Box::pin(
+            prepared.bytes_stream().map(|r| r.map_err(Error::transport)),
+        ))
+    }
+
+    /// Stream `path` into the local file `dest` (created or truncated). Returns bytes
+    /// written. Nothing is created when the sandbox refuses the read (e.g. not found).
+    pub async fn download(
         &self,
         path: &str,
+        dest: impl AsRef<Path>,
         user: Option<&str>,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
-        let timeout = Duration::from_secs(24 * 3600);
-        let suffix = format!("files/stream?{}", q(path, user));
-        let prepared = self
-            .sb
-            .t
-            .execute(Retry::Idempotent, timeout, || {
-                self.sb
-                    .t
-                    .builder(reqwest::Method::GET, &self.sb.p(&suffix), timeout)
-            })
-            .await?;
-        Ok(Box::pin(
-            prepared
-                .response
-                .bytes_stream()
-                .map(|r| r.map_err(Error::transport)),
-        ))
+    ) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+        let mut chunks = self.read_stream(path, user).await?;
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut n = 0u64;
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk).await?;
+            n += chunk.len() as u64;
+        }
+        file.flush().await?;
+        Ok(n)
     }
 
     /// List a directory (`[]` for a missing one).
@@ -614,19 +905,20 @@ impl PtySession {
     pub async fn input(&self, data: impl Into<Bytes>) -> Result<()> {
         let data: Bytes = data.into();
         let suffix = format!("pty/{}/input", self.info.exec_id);
-        let t = self.sb.t.timeout;
         let prepared = self
             .sb
             .t
-            .execute(Retry::Never, t, || {
-                self.sb
-                    .t
-                    .builder(reqwest::Method::POST, &self.sb.p(&suffix), t)
-                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                    .body(data.clone())
-            })
+            .execute(
+                Call::short(Retry::Never, self.sb.t.timeout),
+                reqwest::Method::POST,
+                &self.sb.p(&suffix),
+                |rb| {
+                    rb.header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                        .body(data.clone())
+                },
+            )
             .await?;
-        let _: Value = crate::transport::decode(prepared.response).await?;
+        let _: Value = prepared.json().await?;
         Ok(())
     }
     /// Resize.

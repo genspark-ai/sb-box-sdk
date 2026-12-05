@@ -39,10 +39,10 @@ pub mod blocking;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use client::{Client, ClientBuilder};
+pub use client::{Client, ClientBuilder, PoolLimits};
 pub use error::{redact, ApiErrorBody, Error, LimitInfo, Result};
 pub use sandbox::{
-    BackgroundCommand, Command, Commands, EventStream, Files, Pty, PtySession, Sandbox,
+    BackgroundCommand, ByteStream, Command, Commands, EventStream, Files, Pty, PtySession, Sandbox,
     SeqEventStream,
 };
 pub use sandboxes::Sandboxes;
