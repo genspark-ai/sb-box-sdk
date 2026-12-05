@@ -16,7 +16,8 @@ var keyPattern = regexp.MustCompile(`gsk-[A-Za-z0-9._-]+`)
 // Redact replaces any API key that may appear in s.
 func Redact(s string) string { return keyPattern.ReplaceAllString(s, "gsk-REDACTED") }
 
-// APIError is the base error for every non-2xx response. Typed errors
+// APIError is the base error for every non-2xx response (and, with Status 0,
+// for a failure a command stream reports in an "error" event). Typed errors
 // (*LimitError, *PlanRequiredError, …) embed it; use errors.As or the Is*
 // helpers to classify.
 type APIError struct {
@@ -34,6 +35,10 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	msg := Redact(e.Message)
+	if e.Status == 0 {
+		// Reported inside a stream (an SSE "error" event), not as a response.
+		return "sbbox: " + msg
+	}
 	if e.Code != "" {
 		return fmt.Sprintf("sbbox: %d %s: %s", e.Status, e.Code, msg)
 	}

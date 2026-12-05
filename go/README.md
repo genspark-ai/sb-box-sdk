@@ -59,8 +59,16 @@ func main() {
 | `sbbox.WithBaseURL(url)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | `sbbox.WithTimeout(d)` | — | 60 s per request |
 | `sbbox.WithRetries(n)` | — | 3 |
-| `sbbox.WithHTTPClient(c)` | — | `&http.Client{}` |
 | `sbbox.WithUserAgentSuffix(s)` | — | — |
+| `sbbox.WithDefaultHeaders(map[string]string{…})` | — | added to every request (not `X-Api-Key` / `User-Agent`: `New` fails) |
+| `sbbox.WithRequestHook(func(*http.Request) error)` | — | runs on every request before it is sent, e.g. to refresh a credential |
+| `sbbox.WithPoolLimits(l)`, `sbbox.WithLongPoolLimits(l)` (`sbbox.PoolLimits{MaxConns, MaxIdleConns}`) | — | 100 connections for short calls, 200 for long-running ones; 20 idle kept |
+| `sbbox.WithPoolTimeout(d)` | — | 15 s to get a free connection, then `*PoolTimeoutError` |
+| `sbbox.WithHTTPClient(c)`, `sbbox.WithLongHTTPClient(c)` | — | the SDK's own two pools |
+| `sbbox.WithRequestTimeout(d)` on `Resume` / `Rollback` / `Clone` / `Reset`; `RequestTimeout` in `CreateOptions` / `MigrateOptions` | — | 120 s for that call |
+
+Retries: reads and idempotent lifecycle calls retry on 502/503/504 and connection errors;
+`Create`, `Exec`, `RunCode` and file writes never retry.
 
 All durations sent to the API (`Timeout` on create / resume / exec / run code,
 `SetTimeout`) are **seconds**.
@@ -80,7 +88,9 @@ client.Templates.Grant(ctx, id, userID, &sbbox.GrantOptions{Perm: "read"}) // Gr
 
 // Sandboxes
 client.Sandboxes.Create / List(ctx, "running", "frozen") / Shared / Get / Kill
+client.Sandboxes.Create(ctx, sbbox.CreateOptions{Template: "mine", Region: "westus2"}) // where the name is looked up
 client.Sandboxes.Freeze(ctx, id, true) / Resume / Rollback / Clone / SetTimeout / Reset / Metrics
+client.Sandboxes.GrowDisk / Migrate
 client.Sandboxes.Grant / Grants / Revoke
 
 // Sandbox handle
@@ -90,6 +100,18 @@ for ev, ok := st.Next(); ok; ev, ok = st.Next() { fmt.Print(ev.Data) }
 sb.RunCode(ctx, "import math; math.pi", nil)                           // stateful interpreter (base template)
 bg, _ := sb.Commands.Start(ctx, []string{"npm", "run", "dev"}, nil)     // Input / Close / Wait / Kill / Connect
 sb.Files.Write / Read / ReadText / ReadTo / Open / List
+sb.Files.WriteStream / WriteMany / ReadStream / Download               // large files, see below
+
+// Output as it arrives, and still the full result at the end
+res, err := sb.Exec(ctx, sbbox.ShellCommand("make test"), &sbbox.ExecOptions{
+	OnStdout: func(s string) { fmt.Print(s) },
+	OnStderr: func(s string) { fmt.Fprint(os.Stderr, s) },
+})
+res, err = bg.Result(ctx, nil) // follow a background command to its end; bg.Stdout() / bg.Stderr()
+
+// Disk and template
+up, _ := sb.GrowDisk(ctx, 40, nil)                                     // up.Applied, up.Pending, up.Done()
+mg, _ := sb.Migrate(ctx, sbbox.MigrateOptions{TemplateID: "tpl-…"})    // keeps the disk, cold boot; mg.Changed
 p, _ := sb.Pty.Open(ctx, nil); p.Input(ctx, []byte("ls\n")); p.Connect(ctx)
 ws, _ := sb.Pty.ConnectWS(ctx, &sbbox.PtyOptions{Rows: 40, Cols: 120}) // bidirectional WebSocket terminal
 ```
@@ -114,7 +136,9 @@ case sbbox.IsNotFound(err):            // 404 — unknown id, or the sandbox was
 case sbbox.IsMemoryExpired(err):       // 428 — resume refused; call Reset
 case sbbox.IsDiskLost(err):            // 410 — disk gone; branch on Recovery(): reset/recreate after Resume, resume/rollback/recreate after Reset
 case sbbox.IsCommandTimeout(err):      // 408 — exec / run code hit its timeout
-case sbbox.IsTransport(err):           // network failure
+case sbbox.IsResultUnknown(err):       // connection lost after an exec / run code was sent: it may have run
+case sbbox.IsPoolTimeout(err):         // no free connection within the pool timeout; nothing was sent
+case sbbox.IsTransport(err):           // any other network failure (also true for the two above)
 }
 ```
 
@@ -131,8 +155,75 @@ case sbbox.IsTransport(err):           // network failure
 | 428 | `*MemoryExpiredError` |
 | 499 | `*ClientDisconnectedError` |
 | 5xx | `*InterpreterStartFailedError` (502 interpreter), else `*ServerError` |
+| — | `*TransportError` — no response (connection / IO failure) |
+| — | `*ResultUnknownError` — the connection broke after an `Exec` / `ExecStream` / `RunCode` request was sent: the command may have run. Also a `*TransportError`; these calls are never retried for you |
+| — | `*PoolTimeoutError` — no free connection within the pool timeout; nothing was sent. Also a `*TransportError` (`errors.Is(err, sbbox.ErrPoolTimeout)`) |
+| — | `*IncompleteWriteError` — a file write stored a different number of bytes than were sent (`Expected`, `Written`) |
 
 API keys never appear in error messages.
+
+## Running many sandboxes from one process
+
+Use one client for the whole process (it is safe for concurrent use) and size its pools for
+your concurrency. Short calls (`Get`, `SetTimeout`, `Kill`, …) and long-running calls (`Exec`,
+`ExecStream`, `RunCode`, file transfer, `Wait` / `Connect` of a background command,
+`Pty` connect) use two separate pools, so a burst of long commands cannot make the short calls
+queue:
+
+```go
+client, err := sbbox.New(
+	sbbox.WithPoolLimits(sbbox.PoolLimits{MaxConns: 200, MaxIdleConns: 50}),
+	sbbox.WithLongPoolLimits(sbbox.PoolLimits{MaxConns: 500, MaxIdleConns: 50}),
+	sbbox.WithPoolTimeout(15*time.Second),
+)
+```
+
+A long-running call holds one connection for as long as the command or stream lasts, so the
+long pool's `MaxConns` is the number of commands, streams and transfers that can be in flight
+at once. A call that finds no free connection waits up to the pool timeout and then fails with
+`*PoolTimeoutError` — nothing was sent, and it is not retried. A stream (`ExecStream`,
+`Connect`, `ReadStream`, a WebSocket terminal) gives its connection back when it ends or is
+closed, so close the ones you abandon.
+
+`WithHTTPClient` / `WithLongHTTPClient` replace the pools with your own `*http.Client`; with
+only `WithHTTPClient`, that client carries both kinds of call. Pooling is then yours: the SDK
+bounds concurrency only where you also pass `WithPoolLimits` / `WithLongPoolLimits`.
+
+## Large files
+
+```go
+f, _ := os.Open("dataset.tar")
+defer f.Close()
+sb.Files.Write(ctx, "/data/dataset.tar", f, "")                 // streamed; length checked
+sb.Files.Download(ctx, "/data/out.parquet", "out.parquet", nil) // streamed to disk (or to an io.Writer)
+
+rc, _ := sb.Files.ReadStream(ctx, "/var/log/app.log", nil)      // io.ReadCloser
+defer rc.Close()
+
+sb.Files.WriteMany(ctx, []sbbox.FileWrite{
+	{Path: "/app/a.txt", Data: "text"},
+	{Path: "/app/b.bin", Data: []byte{1, 2, 3}},
+	{Path: "/app/c.tar", Data: f},
+}, nil) // 4 at a time by default
+```
+
+An `io.Reader` is never loaded whole. Its length is taken from `*os.File` (from the current
+position), `*bytes.Reader`, `*bytes.Buffer`, `*strings.Reader` and anything else with `Len()`;
+any other reader is sent with chunked transfer encoding unless you pass
+`WriteStream(ctx, path, r, &sbbox.WriteOptions{Size: n})`. Pass the size when you know it, so
+the write is checked against what the sandbox stored (`*IncompleteWriteError`).
+
+## Things worth knowing
+
+- **A frozen sandbox wakes on use.** The first `Exec`, file, terminal or port request resumes
+  a frozen sandbox by itself (that call takes a few seconds longer); you rarely call `Resume`.
+- **`SetTimeout(ctx, seconds)` sets the lifetime from now**, whether that is later or earlier
+  than the current deadline; `0` clears the deadline. To only ever extend, `Refresh` and
+  compare with `sb.TimeoutAt` first.
+- **`Exec` is never retried.** On `*ResultUnknownError`, look at the sandbox before running
+  the command again.
+- **The per-call budget and the context both apply.** `WithRequestTimeout` (or the 120 s
+  default) bounds each request of a boot call; a shorter context deadline still ends it first.
 
 ## Examples
 

@@ -33,12 +33,20 @@ type mockServer struct {
 	clone        int // 503s before clone succeeds
 	build        int // GETs before template ready
 	fail         int // 503s before /regions succeeds
+	migrate      int // 503s before migrate succeeds
+	// shortWrite, when set, is the "written" every file write answers.
+	shortWrite *int
+	// block holds "block" execs and GET /sandboxes/sbx-block until closed.
+	block chan struct{}
 }
 
 type recordedReq struct {
 	Method, Path, Query string
 	Body                []byte
 	Header              http.Header
+	// ContentLength is -1 for a chunked body (TransferEncoding says so).
+	ContentLength    int64
+	TransferEncoding []string
 }
 
 func sandboxJSON(id, state string) map[string]any {
@@ -53,12 +61,12 @@ func sandboxJSON(id, state string) map[string]any {
 }
 
 func newMock(t *testing.T) *mockServer {
-	m := &mockServer{t: t, files: map[string][]byte{}, freeze: 2, clone: 2, build: 2, fail: 1}
+	m := &mockServer{t: t, files: map[string][]byte{}, freeze: 2, clone: 2, build: 2, fail: 1, migrate: 1, block: make(chan struct{})}
 	mux := http.NewServeMux()
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
-		m.reqs = append(m.reqs, recordedReq{r.Method, r.URL.Path, r.URL.RawQuery, body, r.Header.Clone()})
+		m.reqs = append(m.reqs, recordedReq{r.Method, r.URL.Path, r.URL.RawQuery, body, r.Header.Clone(), r.ContentLength, r.TransferEncoding})
 		m.mu.Unlock()
 		if r.Header.Get("X-Api-Key") != testKey && !strings.HasSuffix(r.URL.Path, "/ws/pty") {
 			writeJSON(w, 401, map[string]any{"detail": "Invalid API key"})
@@ -236,8 +244,55 @@ func (m *mockServer) route(w http.ResponseWriter, r *http.Request, body []byte) 
 	case p == "/sandboxes/sbx-1/grants/bob" && r.Method == "DELETE":
 		writeJSON(w, 200, map[string]any{"status": "revoked"})
 
+	case strings.HasPrefix(p, "/sandboxes/sbx-drop"):
+		// The request arrived; the connection dies without an answer.
+		panic(http.ErrAbortHandler)
+	case p == "/sandboxes/sbx-block" && r.Method == "GET":
+		select {
+		case <-m.block:
+		case <-r.Context().Done():
+		}
+		writeJSON(w, 200, sandboxJSON("sbx-block", "running"))
+	case p == "/sandboxes/sbx-1/resources" && r.Method == "PATCH":
+		size, _ := in["diskSizeGB"].(float64)
+		if size <= 20 {
+			writeJSON(w, 400, map[string]any{"detail": "diskSizeGB must be larger than the current size"})
+			return
+		}
+		rec := sandboxJSON("sbx-1", "running")
+		if in["apply"] == "later" {
+			writeJSON(w, 200, map[string]any{"sandbox": rec, "applied": map[string]any{"diskSizeGB": "recorded"}, "pending": map[string]any{"diskSizeGB": "guest-resize"}})
+			return
+		}
+		rec["diskSizeGB"] = size
+		writeJSON(w, 200, map[string]any{"sandbox": rec, "applied": map[string]any{"diskSizeGB": "host+guest"}, "pending": map[string]any{}})
+	case p == "/sandboxes/sbx-1/migrate":
+		m.mu.Lock()
+		busy := m.migrate
+		m.migrate--
+		m.mu.Unlock()
+		if busy > 0 {
+			w.Header().Set("Retry-After", "0")
+			writeJSON(w, 503, map[string]any{"detail": "sandbox busy"})
+			return
+		}
+		to, _ := in["templateId"].(string)
+		if to == "" {
+			to = "tpl-by-name"
+		}
+		rec := sandboxJSON("sbx-1", "running")
+		rec["templateId"] = to
+		rec["cpuCount"] = 4
+		writeJSON(w, 200, map[string]any{"sandbox": rec, "migration": map[string]any{"fromTemplateId": "tpl-base", "toTemplateId": to, "changed": []string{"guestImage", "cpuCount"}}})
+
 	case p == "/sandboxes/sbx-1/exec":
 		cmd, _ := in["command"].([]any)
+		if len(cmd) > 0 && cmd[0] == "block" {
+			select {
+			case <-m.block:
+			case <-r.Context().Done():
+			}
+		}
 		if len(cmd) == 3 && cmd[2] == "sleep 999" {
 			writeJSON(w, 408, map[string]any{"error": "command timed out after 1s", "stage": "timeout", "killed": true, "sandbox_id": "sbx-1"})
 			return
@@ -248,9 +303,20 @@ func (m *mockServer) route(w http.ResponseWriter, r *http.Request, body []byte) 
 		}
 		writeJSON(w, 200, map[string]any{"stdout": fmt.Sprintf("%v cwd=%v user=%v\n", cmd, in["cwd"], in["user"]), "stderr": "", "exitCode": 0})
 	case p == "/sandboxes/sbx-1/sse/exec":
-		if in["command"].([]any)[0] == "explode" {
+		switch in["command"].([]any)[0] {
+		case "explode":
 			sse(w, "event: execId\ndata: {\"execId\":\"e9\"}\n\n", "event: error\ndata: {\"error\":\"spawn failed\",\"stage\":\"start\"}\n\n")
 			return
+		case "slow":
+			sse(w, "event: stdout\ndata: {\"data\":\"a\"}\n\n", "event: error\ndata: {\"error\":\"timed out\",\"stage\":\"timeout\"}\n\n")
+			return
+		case "noexit":
+			sse(w, "event: stdout\ndata: {\"data\":\"a\"}\n\n")
+			return
+		case "cut":
+			// Output starts, then the connection breaks mid-stream.
+			sse(w, "event: stdout\ndata: {\"data\":\"a\"}\n\n")
+			panic(http.ErrAbortHandler)
 		}
 		sse(w, ": comment\n\n", "event: execId\ndata: {\"execId\":\"e1\"}\n\n", "id: 1\nevent: stdout\ndata: {\"data\":\"hello\\n\"}\n\n",
 			"id: 2\nevent: stderr\ndata: {\"data\":\"warn\"}\n\n", "event: exit\ndata: {\"exitCode\":3}\n\n")
@@ -295,8 +361,12 @@ func (m *mockServer) route(w http.ResponseWriter, r *http.Request, body []byte) 
 		}
 		m.mu.Lock()
 		m.files[r.URL.Query().Get("path")] = body
+		written := len(body)
+		if m.shortWrite != nil {
+			written = *m.shortWrite
+		}
 		m.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"written": len(body)})
+		writeJSON(w, 200, map[string]any{"written": written})
 	case p == "/sandboxes/sbx-1/files/stream" && r.Method == "GET":
 		m.mu.Lock()
 		b, ok := m.files[r.URL.Query().Get("path")]

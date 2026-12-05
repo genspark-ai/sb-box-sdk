@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Regions is the answer of GET /regions.
@@ -153,6 +154,8 @@ type Network struct {
 type CreateOptions struct {
 	Template   string
 	TemplateID string
+	// Region is where a template name is looked up ("" = the default region).
+	Region string
 	// Timeout in seconds; 0 = no deadline.
 	Timeout int
 	// OnTimeout is "freeze" (default) or "kill".
@@ -160,6 +163,81 @@ type CreateOptions struct {
 	Metadata  map[string]string
 	EnvVars   map[string]string
 	Network   *Network
+	// RequestTimeout is how long the create call itself may take
+	// (0 = 120 s). The context deadline applies as well.
+	RequestTimeout time.Duration
+}
+
+// CallOption tunes one call of Resume, Rollback, Clone or Reset.
+type CallOption func(*callConfig)
+
+type callConfig struct{ requestTimeout time.Duration }
+
+// WithRequestTimeout sets how long each request of the call may take
+// (default 120 s). The context deadline applies as well.
+func WithRequestTimeout(d time.Duration) CallOption {
+	return func(c *callConfig) { c.requestTimeout = d }
+}
+
+const bootTimeout = 120 * time.Second
+
+func bootTimeoutFor(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return bootTimeout
+}
+
+func callTimeout(opts []CallOption) time.Duration {
+	var cfg callConfig
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
+	}
+	return bootTimeoutFor(cfg.requestTimeout)
+}
+
+// GrowDiskOptions are the optional inputs of GrowDisk.
+type GrowDiskOptions struct {
+	// Apply is "now" (default) or "later": "later" only records the size, it
+	// takes effect on the next resume or reset.
+	Apply string
+}
+
+// ResourceUpdate is the answer of GrowDisk. Applied says what took effect
+// ("diskSizeGB": "host+guest", "host" or "recorded"), Pending what is still
+// to come ("guest-resize" or "next-resume"; empty when done). Sandbox is the
+// updated record.
+type ResourceUpdate struct {
+	Applied map[string]any
+	Pending map[string]any
+	Sandbox *SandboxInfo
+	Raw     json.RawMessage
+}
+
+// Done reports whether nothing is pending.
+func (r *ResourceUpdate) Done() bool { return len(r.Pending) == 0 }
+
+// MigrateOptions name the target of Migrate: exactly one of TemplateID and
+// Template (a template name).
+type MigrateOptions struct {
+	TemplateID string
+	Template   string
+	// RequestTimeout is how long each request of the call may take
+	// (0 = 120 s). The context deadline applies as well.
+	RequestTimeout time.Duration
+}
+
+// Migration is the answer of Migrate: the templates involved and Changed, the
+// list of what differed between them. An empty list means nothing differed
+// and the sandbox was not restarted. Sandbox is the updated record.
+type Migration struct {
+	FromTemplateID string
+	ToTemplateID   string
+	Changed        []string
+	Sandbox        *SandboxInfo
+	Raw            json.RawMessage
 }
 
 // SandboxVersion is one save point of a sandbox.
@@ -272,6 +350,59 @@ type ExecOptions struct {
 	Env     map[string]string
 	User    string
 	Timeout int // seconds, default 60, max 600
+	// OnStdout / OnStderr, when either is set, make Exec stream the output:
+	// each is called with the chunks as they arrive (from the calling
+	// goroutine) and the returned CommandResult still carries the whole
+	// output. ExecStream ignores them.
+	OnStdout func(string)
+	OnStderr func(string)
+}
+
+// ResultOptions are the optional inputs of BackgroundCommand.Result.
+type ResultOptions struct {
+	// OnStdout / OnStderr are called with each chunk as it arrives.
+	OnStdout func(string)
+	OnStderr func(string)
+	// FromSeq re-attaches after this sequence id (0 = from the beginning).
+	FromSeq int64
+}
+
+// WriteOptions are the optional inputs of Files.WriteStream.
+type WriteOptions struct {
+	// User owns the file ("" = the sandbox default user).
+	User string
+	// Size is the number of bytes the reader will yield. 0 = detect it
+	// (*os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader and anything
+	// else with Len() int); when it stays unknown the body is sent with
+	// chunked transfer encoding and the stored count is not checked.
+	Size int64
+	// Timeout bounds the transfer (0 = 10 minutes).
+	Timeout time.Duration
+}
+
+// ReadOptions are the optional inputs of Files.ReadStream and Files.Download.
+type ReadOptions struct {
+	// User reads as this user ("" = the sandbox default user).
+	User string
+	// Timeout bounds the transfer (0 = 10 minutes).
+	Timeout time.Duration
+}
+
+// FileWrite is one file of Files.WriteMany. Data is a []byte, a string or an
+// io.Reader; Size and User are as in WriteOptions (User "" = the batch's).
+type FileWrite struct {
+	Path string
+	Data any
+	Size int64
+	User string
+}
+
+// WriteManyOptions are the optional inputs of Files.WriteMany.
+type WriteManyOptions struct {
+	// User owns the files that name none.
+	User string
+	// Concurrency is the number of writes in flight at once (default 4).
+	Concurrency int
 }
 
 // CommandResult is the answer of exec. A non-zero ExitCode is data, not an error.
