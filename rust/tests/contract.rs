@@ -1665,7 +1665,7 @@ async fn cut_sandbox(cut: Cut) -> sbbox::Sandbox {
 async fn a_connection_lost_after_sending_is_result_unknown() {
     let sb = cut_sandbox(Cut::BeforeResponse).await;
     let o = ExecOptions::default();
-    let errors = vec![
+    let errors = [
         sb.exec("make install", &o).await.unwrap_err(),
         sb.run_code("x = 1", &RunCodeOptions::default())
             .await
