@@ -16,8 +16,9 @@ jobs:
       id-token: write
     defaults: { run: { working-directory: rust } }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: stable }
       - run: cargo test --all-features
       - name: Tag must match crate version
         run: |
@@ -32,7 +33,7 @@ jobs:
           fi
       # Token exchange runs even when the version is already published, so a
       # re-run proves the crates.io trusted-publisher binding without publishing.
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: auth
       - run: cargo publish
         if: steps.check.outputs.skip != 'true'
