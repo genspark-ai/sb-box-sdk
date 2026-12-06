@@ -1,0 +1,79 @@
+name: e2e
+
+# Runs every SDK's smoke example against the real service, keyless: the job trades its own
+# GitHub OIDC token for a short-lived API key (see "Keyless access (OIDC)" in API.md).
+# It needs a trust rule on the account that pays for the run and the rule's audience in the
+# repository variable SBBOX_E2E_AUDIENCE; without the variable every job is skipped.
+# Every job runs in the `e2e` environment, which only the main branch may use: the rule trusts
+# that environment's subject and nothing else, so no pull request, fork or other workflow of
+# this repository can get a key.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SBBOX_OIDC_AUDIENCE: ${{ vars.SBBOX_E2E_AUDIENCE }}
+
+jobs:
+  python:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e
+    timeout-minutes: 15
+    defaults: { run: { working-directory: python } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: '3.12' }
+      - run: pip install -e .
+      - run: python examples/smoke.py
+
+  typescript:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e
+    timeout-minutes: 15
+    defaults: { run: { working-directory: typescript } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: '22' }
+      - run: npm ci
+      - run: npm run build
+      - run: npx --yes tsx examples/smoke.ts
+
+  go:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e
+    timeout-minutes: 15
+    defaults: { run: { working-directory: go/examples } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version: stable }
+      - run: go run ./smoke
+
+  rust:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e
+    timeout-minutes: 20
+    defaults: { run: { working-directory: rust } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: stable }
+      - run: cargo run --example smoke --all-features

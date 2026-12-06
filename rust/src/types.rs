@@ -238,6 +238,9 @@ pub struct CreateSandboxRequest {
     pub template_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
+    /// Region in which a `template_name` is looked up; `None` = the account default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     /// Lifetime in seconds; `None`/0 = no deadline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
@@ -275,6 +278,11 @@ impl CreateSandboxRequest {
     }
     pub fn timeout(mut self, seconds: u64) -> Self {
         self.timeout = Some(seconds);
+        self
+    }
+    /// Region in which the template name is looked up.
+    pub fn region(mut self, region: impl Into<String>) -> Self {
+        self.region = Some(region.into());
         self
     }
     pub fn on_timeout(mut self, on_timeout: OnTimeout) -> Self {
@@ -392,6 +400,112 @@ pub struct MetricPoint {
     pub disk_total: Option<f64>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// When a disk grow takes effect (`grow_disk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskApply {
+    /// Grow the disk right away (the default; online on a running sandbox).
+    Now,
+    /// Only record the size; it takes effect on the next resume or reset.
+    Later,
+}
+
+/// Answer of `grow_disk` (`PATCH /sandboxes/{id}/resources`). `applied` says what took effect
+/// (`diskSizeGB`: `host+guest` / `host` / `recorded`), `pending` what is still to come
+/// (`guest-resize` / `next-resume`; empty when done).
+#[derive(Debug, Clone)]
+pub struct ResourceUpdate {
+    pub applied: Map<String, Value>,
+    pub pending: Map<String, Value>,
+    /// The updated record, when the answer carried one.
+    pub sandbox: Option<SandboxInfo>,
+    /// The whole answer.
+    pub raw: Value,
+}
+
+impl ResourceUpdate {
+    /// True when nothing is pending.
+    pub fn done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn from_value(raw: Value) -> Self {
+        let map = |k: &str| raw.get(k).and_then(Value::as_object).cloned();
+        Self {
+            applied: map("applied").unwrap_or_default(),
+            pending: map("pending").unwrap_or_default(),
+            sandbox: record_of(&raw),
+            raw,
+        }
+    }
+}
+
+/// The template a sandbox is migrated onto (`migrate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrateTarget {
+    /// A template id (`tpl-…`).
+    TemplateId(String),
+    /// A template name.
+    TemplateName(String),
+}
+
+impl MigrateTarget {
+    /// Target a template by id.
+    pub fn id(id: impl Into<String>) -> Self {
+        Self::TemplateId(id.into())
+    }
+    /// Target a template by name.
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::TemplateName(name.into())
+    }
+}
+
+/// Answer of `migrate` (`POST /sandboxes/{id}/migrate`): the templates involved and `changed`,
+/// the list of what differed. An empty list means nothing differed and the sandbox was not
+/// restarted.
+#[derive(Debug, Clone)]
+pub struct Migration {
+    pub from_template_id: Option<String>,
+    pub to_template_id: Option<String>,
+    pub changed: Vec<String>,
+    /// The updated record, when the answer carried one.
+    pub sandbox: Option<SandboxInfo>,
+    /// The whole answer.
+    pub raw: Value,
+}
+
+impl Migration {
+    pub(crate) fn from_value(raw: Value) -> Self {
+        let m = raw.get("migration");
+        let s = |k: &str| {
+            m.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        Self {
+            from_template_id: s("fromTemplateId"),
+            to_template_id: s("toTemplateId"),
+            changed: m
+                .and_then(|m| m.get("changed"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            sandbox: record_of(&raw),
+            raw,
+        }
+    }
+}
+
+fn record_of(raw: &Value) -> Option<SandboxInfo> {
+    raw.get("sandbox")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 // ---------------------------------------------------------------- commands

@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Optional
 
 import httpx
 
-from ._client import _AsyncHTTP, _Core, _SyncHTTP
+from ._client import DEFAULT_POOL_TIMEOUT, _AsyncHTTP, _Core, _SyncHTTP
+from .oidc import OidcAuth, TokenSource
 from .sandboxes import AsyncSandboxes, Sandboxes
 from .templates import AsyncTemplates, Templates
 from .types import Limits, Regions, Usage
+
+# What stands in for the API key until the OIDC exchange has put the real one on a request.
+_KEYLESS = "keyless"
+
+
+def _check_pools(transport: object, long_transport: object, limits: object, long_limits: object) -> None:
+    # A transport the caller supplies owns its connections: the SDK cannot size it.
+    if transport is not None and limits is not None:
+        raise ValueError("limits= has no effect with transport=: size the pool on your transport")
+    if (long_transport is not None or transport is not None) and long_limits is not None:
+        raise ValueError(
+            "long_limits= has no effect with transport= / long_transport=: size the pool on your transport"
+        )
 
 
 class Client:
@@ -17,6 +32,14 @@ class Client:
 
     ``api_key`` defaults to ``SBBOX_API_KEY`` / ``GSK_API_KEY``; ``base_url`` to ``SBBOX_BASE_URL``
     or the production API.
+
+    Connections: short calls and long-running calls (``exec``, streams, file transfer, ``wait``)
+    use two separate pools, sized by ``limits`` and ``long_limits`` (``httpx.Limits``). A request
+    waits at most ``pool_timeout`` seconds for a free connection, then raises
+    :class:`~sbbox.PoolTimeoutError`. ``default_headers`` are added to every request; ``auth`` is
+    an ``httpx.Auth`` run on every request (for example to refresh a credential). ``transport`` /
+    ``long_transport`` replace the pools altogether: you own pooling then, the SDK sets no limit
+    (and refuses ``limits`` / ``long_limits`` next to them).
     """
 
     def __init__(
@@ -28,11 +51,77 @@ class Client:
         retries: int = 3,
         user_agent_suffix: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
+        long_transport: Optional[httpx.BaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        auth: Optional[httpx.Auth] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
-        self._core = _Core(api_key, base_url, timeout, retries, user_agent_suffix)
-        self._http = _SyncHTTP(self._core, transport)
+        _check_pools(transport, long_transport, limits, long_limits)
+        self._core = _Core(
+            api_key,
+            base_url,
+            timeout,
+            retries,
+            user_agent_suffix,
+            default_headers=default_headers,
+            pool_timeout=pool_timeout,
+        )
+        self._http = _SyncHTTP(
+            self._core,
+            transport,
+            long_transport=long_transport,
+            limits=limits,
+            long_limits=long_limits,
+            auth=auth,
+        )
         self.sandboxes = Sandboxes(self._http)
         self.templates = Templates(self._http)
+
+    @classmethod
+    def from_oidc(
+        cls,
+        token: TokenSource,
+        *,
+        base_url: Optional[str] = None,
+        timeout: float = 60,
+        retries: int = 3,
+        user_agent_suffix: Optional[str] = None,
+        transport: Optional[httpx.BaseTransport] = None,
+        long_transport: Optional[httpx.BaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+    ) -> Client:
+        """A client that needs no stored key: it trades an OIDC token for a short-lived one.
+
+        ``token`` is the OIDC token of the workload (a CI job, a Kubernetes
+        service account) or, better, a callable that returns a fresh one — for
+        example ``lambda: sbbox.github_actions_token(audience)``. The token's
+        audience must be the audience of a trust rule of the account. The key
+        is obtained on first use and renewed shortly before it expires.
+        """
+        auth = OidcAuth(
+            token,
+            base_url=base_url,
+            transport=transport,
+        )
+        return cls(
+            _KEYLESS,
+            base_url=base_url,
+            timeout=timeout,
+            retries=retries,
+            user_agent_suffix=user_agent_suffix,
+            transport=transport,
+            long_transport=long_transport,
+            default_headers=default_headers,
+            auth=auth,
+            limits=limits,
+            long_limits=long_limits,
+            pool_timeout=pool_timeout,
+        )
 
     @property
     def base_url(self) -> str:
@@ -74,11 +163,77 @@ class AsyncClient:
         retries: int = 3,
         user_agent_suffix: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        long_transport: Optional[httpx.AsyncBaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        auth: Optional[httpx.Auth] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
-        self._core = _Core(api_key, base_url, timeout, retries, user_agent_suffix)
-        self._http = _AsyncHTTP(self._core, transport)
+        _check_pools(transport, long_transport, limits, long_limits)
+        self._core = _Core(
+            api_key,
+            base_url,
+            timeout,
+            retries,
+            user_agent_suffix,
+            default_headers=default_headers,
+            pool_timeout=pool_timeout,
+        )
+        self._http = _AsyncHTTP(
+            self._core,
+            transport,
+            long_transport=long_transport,
+            limits=limits,
+            long_limits=long_limits,
+            auth=auth,
+        )
         self.sandboxes = AsyncSandboxes(self._http)
         self.templates = AsyncTemplates(self._http)
+
+    @classmethod
+    def from_oidc(
+        cls,
+        token: TokenSource,
+        *,
+        base_url: Optional[str] = None,
+        timeout: float = 60,
+        retries: int = 3,
+        user_agent_suffix: Optional[str] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        long_transport: Optional[httpx.AsyncBaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+    ) -> AsyncClient:
+        """A client that needs no stored key: it trades an OIDC token for a short-lived one.
+
+        ``token`` is the OIDC token of the workload (a CI job, a Kubernetes
+        service account) or, better, a callable that returns a fresh one — for
+        example ``lambda: sbbox.github_actions_token(audience)``. The token's
+        audience must be the audience of a trust rule of the account. The key
+        is obtained on first use and renewed shortly before it expires.
+        """
+        auth = OidcAuth(
+            token,
+            base_url=base_url,
+            async_transport=transport,
+        )
+        return cls(
+            _KEYLESS,
+            base_url=base_url,
+            timeout=timeout,
+            retries=retries,
+            user_agent_suffix=user_agent_suffix,
+            transport=transport,
+            long_transport=long_transport,
+            default_headers=default_headers,
+            auth=auth,
+            limits=limits,
+            long_limits=long_limits,
+            pool_timeout=pool_timeout,
+        )
 
     @property
     def base_url(self) -> str:

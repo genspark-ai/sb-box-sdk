@@ -7,14 +7,14 @@ import json
 import os
 import random
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Dict, List, Optional, Union
 
 import httpx
 
 from ._sse import SSEEvent, aiter_sse, iter_sse
 from ._version import __version__
-from .errors import TransportError, error_for_response, redact
+from .errors import PoolTimeoutError, ResultUnknownError, TransportError, error_for_response, redact
 
 DEFAULT_BASE_URL = "https://www.genspark.ai/api/sb-box/v1"
 USER_AGENT = f"sbbox-python-sdk/{__version__} (+https://www.genspark.ai/sb-box/docs)"
@@ -22,6 +22,13 @@ USER_AGENT = f"sbbox-python-sdk/{__version__} (+https://www.genspark.ai/sb-box/d
 _RETRY_STATUSES = (502, 503, 504)
 _BACKOFF = (0.5, 1.0, 2.0)
 _CONNECT_TIMEOUT = 10.0
+DEFAULT_POOL_TIMEOUT = 15.0
+# Short calls (get / list / kill / set_timeout ...) and long-running calls (exec, streams, file
+# transfer, wait) ride separate connection pools, so a burst of long commands cannot keep the
+# short calls waiting for a connection.
+DEFAULT_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+DEFAULT_LONG_LIMITS = httpx.Limits(max_connections=200, max_keepalive_connections=20)
+FILE_CHUNK = 1024 * 1024
 
 
 class _NoDeadline:
@@ -35,6 +42,27 @@ NO_DEADLINE = _NoDeadline()
 RequestTimeout = Union[None, float, _NoDeadline]
 Json = Dict[str, Any]
 Body = Union[None, Mapping[str, Any], bytes]
+# Headers a caller may not replace through ``default_headers`` (the SDK owns them).
+_RESERVED_HEADERS = ("x-api-key", "user-agent")
+
+
+def transport_error(
+    method: str, path: str, exc: Optional[BaseException], *, sent: bool = False
+) -> TransportError:
+    """The SDK error for a request that produced no HTTP response.
+
+    ``sent=True`` marks a call that is never retried because it has side effects (``exec``,
+    ``run_code``): when the failure happened after the connection was made, the server may have
+    run it, and the caller gets :class:`ResultUnknownError` instead of a plain transport error.
+    """
+    msg = f"{method} {path}: {redact(exc)}"
+    if isinstance(exc, httpx.PoolTimeout):
+        return PoolTimeoutError(
+            f"{method} {path}: no free connection in the pool ({redact(exc) or 'pool timeout'})"
+        )
+    if sent and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return ResultUnknownError(msg)
+    return TransportError(msg)
 
 
 def resolve_api_key(api_key: Optional[str]) -> str:
@@ -97,15 +125,23 @@ class _Core:
         timeout: float,
         retries: int,
         user_agent_suffix: Optional[str],
+        default_headers: Optional[Mapping[str, str]] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
     ) -> None:
         self.api_key = resolve_api_key(api_key)
         self.base_url = resolve_base_url(base_url)
         self.timeout = timeout
         self.retries = max(0, retries)
+        self.pool_timeout = pool_timeout
         ua = USER_AGENT
         if user_agent_suffix:
             ua = f"{ua} {user_agent_suffix}"
-        self.headers = {"X-Api-Key": self.api_key, "User-Agent": ua, "Accept": "application/json"}
+        self.headers: Dict[str, str] = {}
+        for k, v in (default_headers or {}).items():
+            if str(k).lower() in _RESERVED_HEADERS:
+                raise ValueError(f"default_headers may not set {k!r}; use api_key= / user_agent_suffix=")
+            self.headers[str(k)] = str(v)
+        self.headers.update({"X-Api-Key": self.api_key, "User-Agent": ua, "Accept": "application/json"})
 
     def url(self, path: str) -> str:
         return f"{self.base_url}/{path.lstrip('/')}"
@@ -119,13 +155,16 @@ class _Core:
         body: Body = None,
         timeout: RequestTimeout = None,
         stream: bool = False,
+        content: Any = None,
+        content_length: Optional[int] = None,
     ) -> Dict[str, Any]:
         headers = dict(self.headers)
-        deadline: Any
+        # Waiting for a free connection has its own, short budget (``pool_timeout``): a request
+        # that cannot get one fails fast with PoolTimeoutError instead of using up its deadline.
         if isinstance(timeout, _NoDeadline):
-            deadline = httpx.Timeout(None, connect=_CONNECT_TIMEOUT)
+            deadline = httpx.Timeout(None, connect=_CONNECT_TIMEOUT, pool=self.pool_timeout)
         else:
-            deadline = timeout if timeout is not None else self.timeout
+            deadline = httpx.Timeout(timeout if timeout is not None else self.timeout, pool=self.pool_timeout)
         kw: Dict[str, Any] = {
             "method": method,
             "url": self.url(path),
@@ -134,7 +173,13 @@ class _Core:
         }
         if params:
             kw["params"] = {k: v for k, v in params.items() if v is not None}
-        if isinstance(body, (bytes, bytearray)):
+        if content is not None:
+            # A streamed request body (file upload): chunks are sent as they are produced.
+            headers["Content-Type"] = "application/octet-stream"
+            if content_length is not None:
+                headers["Content-Length"] = str(int(content_length))
+            kw["content"] = content
+        elif isinstance(body, (bytes, bytearray)):
             headers["Content-Type"] = "application/octet-stream"
             kw["content"] = bytes(body)
         elif body is not None:
@@ -157,12 +202,34 @@ class _Core:
 
 
 class _SyncHTTP:
-    def __init__(self, core: _Core, transport: Optional[httpx.BaseTransport] = None) -> None:
+    def __init__(
+        self,
+        core: _Core,
+        transport: Optional[httpx.BaseTransport] = None,
+        *,
+        long_transport: Optional[httpx.BaseTransport] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        auth: Optional[httpx.Auth] = None,
+    ) -> None:
         self.core = core
-        self._http = httpx.Client(transport=transport) if transport is not None else httpx.Client()
+        if transport is not None:
+            self._http = httpx.Client(transport=transport, auth=auth)
+        else:
+            self._http = httpx.Client(limits=limits or DEFAULT_LIMITS, auth=auth)
+        # Long-running calls: their own pool. A caller-supplied ``transport`` without a
+        # ``long_transport`` carries both (the caller owns pooling then).
+        if long_transport is not None:
+            self._long = httpx.Client(transport=long_transport, auth=auth)
+        elif transport is not None:
+            self._long = self._http
+        else:
+            self._long = httpx.Client(limits=long_limits or DEFAULT_LONG_LIMITS, auth=auth)
 
     def close(self) -> None:
         self._http.close()
+        if self._long is not self._http:
+            self._long.close()
 
     def request(
         self,
@@ -174,18 +241,33 @@ class _SyncHTTP:
         timeout: RequestTimeout = None,
         retry: bool = False,
         retry_after_until: Optional[float] = None,
+        long: bool = False,
+        sent: bool = False,
+        content: Optional[Iterable[bytes]] = None,
+        content_length: Optional[int] = None,
     ) -> httpx.Response:
-        kw = self.core.build(method, path, params=params, body=body, timeout=timeout)
+        kw = self.core.build(
+            method,
+            path,
+            params=params,
+            body=body,
+            timeout=timeout,
+            content=content,
+            content_length=content_length,
+        )
+        http = self._long if long else self._http
         attempt = 0
         while True:
             exc: Optional[Exception] = None
             resp: Optional[httpx.Response] = None
             try:
-                resp = self._http.request(**kw)
+                resp = http.request(**kw)
+            except httpx.PoolTimeout as e:
+                raise transport_error(method, path, e) from e
             except httpx.HTTPError as e:
                 exc = e
             if resp is not None:
-                # 503 + Retry-After honoured until the call deadline (clone / reset).
+                # 503 + Retry-After honoured until the call deadline (clone / reset / migrate).
                 if (
                     retry_after_until is not None
                     and resp.status_code == 503
@@ -199,7 +281,7 @@ class _SyncHTTP:
                     raise_for_response(resp)
                     return resp
             elif not (retry and self.core.should_retry(attempt, None, exc)):
-                raise TransportError(f"{method} {path}: {redact(exc)}") from exc
+                raise transport_error(method, path, exc, sent=sent) from exc
             time.sleep(self.core.backoff(attempt))
             attempt += 1
 
@@ -215,25 +297,66 @@ class _SyncHTTP:
         body: Body = None,
         params: Optional[Mapping[str, Any]] = None,
         timeout: RequestTimeout = None,
+        sent: bool = False,
     ) -> Iterator[SSEEvent]:
         kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
         try:
-            with self._http.stream(**kw) as resp:
+            with self._long.stream(**kw) as resp:
                 if resp.status_code >= 400:
                     resp.read()
                     raise_for_response(resp)
                 yield from iter_sse(resp.iter_text())
         except httpx.HTTPError as e:
-            raise TransportError(f"{method} {path}: {redact(e)}") from e
+            raise transport_error(method, path, e, sent=sent) from e
+
+    def stream_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        timeout: RequestTimeout = None,
+        chunk_size: int = FILE_CHUNK,
+    ) -> Iterator[bytes]:
+        """The response body in chunks, never held in memory as a whole (file download)."""
+        kw = self.core.build(method, path, params=params, timeout=timeout)
+        try:
+            with self._long.stream(**kw) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise_for_response(resp)
+                yield from resp.iter_bytes(chunk_size)
+        except httpx.HTTPError as e:
+            raise transport_error(method, path, e) from e
 
 
 class _AsyncHTTP:
-    def __init__(self, core: _Core, transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
+    def __init__(
+        self,
+        core: _Core,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        *,
+        long_transport: Optional[httpx.AsyncBaseTransport] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        auth: Optional[httpx.Auth] = None,
+    ) -> None:
         self.core = core
-        self._http = httpx.AsyncClient(transport=transport) if transport is not None else httpx.AsyncClient()
+        if transport is not None:
+            self._http = httpx.AsyncClient(transport=transport, auth=auth)
+        else:
+            self._http = httpx.AsyncClient(limits=limits or DEFAULT_LIMITS, auth=auth)
+        if long_transport is not None:
+            self._long = httpx.AsyncClient(transport=long_transport, auth=auth)
+        elif transport is not None:
+            self._long = self._http
+        else:
+            self._long = httpx.AsyncClient(limits=long_limits or DEFAULT_LONG_LIMITS, auth=auth)
 
     async def aclose(self) -> None:
         await self._http.aclose()
+        if self._long is not self._http:
+            await self._long.aclose()
 
     async def request(
         self,
@@ -245,14 +368,29 @@ class _AsyncHTTP:
         timeout: RequestTimeout = None,
         retry: bool = False,
         retry_after_until: Optional[float] = None,
+        long: bool = False,
+        sent: bool = False,
+        content: Optional[AsyncIterable[bytes]] = None,
+        content_length: Optional[int] = None,
     ) -> httpx.Response:
-        kw = self.core.build(method, path, params=params, body=body, timeout=timeout)
+        kw = self.core.build(
+            method,
+            path,
+            params=params,
+            body=body,
+            timeout=timeout,
+            content=content,
+            content_length=content_length,
+        )
+        http = self._long if long else self._http
         attempt = 0
         while True:
             exc: Optional[Exception] = None
             resp: Optional[httpx.Response] = None
             try:
-                resp = await self._http.request(**kw)
+                resp = await http.request(**kw)
+            except httpx.PoolTimeout as e:
+                raise transport_error(method, path, e) from e
             except httpx.HTTPError as e:
                 exc = e
             if resp is not None:
@@ -269,7 +407,7 @@ class _AsyncHTTP:
                     raise_for_response(resp)
                     return resp
             elif not (retry and self.core.should_retry(attempt, None, exc)):
-                raise TransportError(f"{method} {path}: {redact(exc)}") from exc
+                raise transport_error(method, path, exc, sent=sent) from exc
             await asyncio.sleep(self.core.backoff(attempt))
             attempt += 1
 
@@ -285,17 +423,38 @@ class _AsyncHTTP:
         body: Body = None,
         params: Optional[Mapping[str, Any]] = None,
         timeout: RequestTimeout = None,
+        sent: bool = False,
     ) -> AsyncIterator[SSEEvent]:
         kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
         try:
-            async with self._http.stream(**kw) as resp:
+            async with self._long.stream(**kw) as resp:
                 if resp.status_code >= 400:
                     await resp.aread()
                     raise_for_response(resp)
                 async for ev in aiter_sse(resp.aiter_text()):
                     yield ev
         except httpx.HTTPError as e:
-            raise TransportError(f"{method} {path}: {redact(e)}") from e
+            raise transport_error(method, path, e, sent=sent) from e
+
+    async def stream_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        timeout: RequestTimeout = None,
+        chunk_size: int = FILE_CHUNK,
+    ) -> AsyncIterator[bytes]:
+        kw = self.core.build(method, path, params=params, timeout=timeout)
+        try:
+            async with self._long.stream(**kw) as resp:
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    raise_for_response(resp)
+                async for chunk in resp.aiter_bytes(chunk_size):
+                    yield chunk
+        except httpx.HTTPError as e:
+            raise transport_error(method, path, e) from e
 
 
 def normalize_command(command: Union[str, Sequence[str]]) -> List[str]:

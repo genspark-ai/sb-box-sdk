@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Version is the SDK version sent in the User-Agent.
-const Version = "0.1.1"
+const Version = "0.2.0"
 
 const defaultBaseURL = "https://www.genspark.ai/api/sb-box/v1"
 
@@ -32,7 +36,23 @@ type requestSpec struct {
 	// honourRetryAfter re-tries 503 with Retry-After until the context / deadline ends.
 	honourRetryAfter bool
 	accept           string
+	// long routes the call to the pool for long-running calls (exec, streams,
+	// run-code, file transfer, wait / connect).
+	long bool
+	// sent marks a call with side effects that is never retried (exec,
+	// sse/exec, run-code): a failure after the request went out is reported as
+	// *ResultUnknownError instead of a plain *TransportError.
+	sent bool
+	// rawStream sends raw as it is read: never buffered, never replayed.
+	// rawLen is its length (sent as Content-Length), or -1 when unknown
+	// (chunked transfer encoding).
+	rawStream bool
+	rawLen    int64
 }
+
+// readerOnly hides the concrete type of a streamed body, so net/http neither
+// closes the caller's reader nor guesses a length the SDK already decided.
+type readerOnly struct{ io.Reader }
 
 func (c *Client) userAgent() string {
 	ua := "sbbox-go-sdk/" + Version + " (+https://www.genspark.ai/sb-box/docs)"
@@ -42,7 +62,7 @@ func (c *Client) userAgent() string {
 	return ua
 }
 
-func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Request, error) {
+func (c *Client) newRequest(ctx context.Context, spec *requestSpec, apiKey string) (*http.Request, error) {
 	u := c.baseURL + spec.path
 	if len(spec.query) > 0 {
 		u += "?" + spec.query.Encode()
@@ -58,6 +78,9 @@ func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Reque
 		ctype = "application/json"
 	} else if spec.raw != nil {
 		body = spec.raw
+		if spec.rawStream {
+			body = readerOnly{spec.raw}
+		}
 		ctype = spec.rawType
 		if ctype == "" {
 			ctype = "application/octet-stream"
@@ -67,7 +90,21 @@ func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Reque
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-Api-Key", c.apiKey)
+	if spec.rawStream {
+		req.GetBody = nil
+		switch {
+		case spec.rawLen > 0:
+			req.ContentLength = spec.rawLen
+		case spec.rawLen == 0:
+			// net/http reads "length 0 with a body" as "unknown length".
+			req.Body = http.NoBody
+			req.ContentLength = 0
+		}
+	}
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("X-Api-Key", apiKey)
 	req.Header.Set("User-Agent", c.userAgent())
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
@@ -77,7 +114,110 @@ func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Reque
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
+	if c.hook != nil {
+		if err := c.hook(req); err != nil {
+			return nil, fmt.Errorf("sbbox: request hook: %w", err)
+		}
+	}
 	return req, nil
+}
+
+// poolGate bounds how many calls of one pool are in flight. net/http's own
+// MaxConnsPerHost blocks without a timeout, so the bound lives here: a slot is
+// taken before the request is built and given back when the response body is
+// closed (or the stream ends).
+type poolGate struct {
+	name string
+	sem  chan struct{}
+}
+
+func newPoolGate(name string, size int) *poolGate {
+	return &poolGate{name: name, sem: make(chan struct{}, size)}
+}
+
+// acquire takes a slot, waiting at most wait (<= 0: only ctx bounds the wait).
+// A nil gate never blocks. The returned release is safe to call more than once.
+func (g *poolGate) acquire(ctx context.Context, wait time.Duration) (func(), error) {
+	if g == nil {
+		return func() {}, nil
+	}
+	select {
+	case g.sem <- struct{}{}:
+		return g.releaser(), nil
+	default:
+	}
+	var expired <-chan time.Time
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		expired = t.C
+	}
+	select {
+	case g.sem <- struct{}{}:
+		return g.releaser(), nil
+	case <-expired:
+		return nil, &PoolTimeoutError{TransportError: &TransportError{Err: ErrPoolTimeout}, Pool: g.name, Size: cap(g.sem), Wait: wait}
+	case <-ctx.Done():
+		return nil, &TransportError{Err: ctx.Err()}
+	}
+}
+
+func (g *poolGate) releaser() func() {
+	var once sync.Once
+	return func() { once.Do(func() { <-g.sem }) }
+}
+
+// sendState records how far a request got, for calls that must tell "never
+// sent" from "sent, answer lost".
+//
+// httptrace is used rather than inspecting the returned error: error shapes
+// differ between a refused dial, a failed TLS handshake, a proxy CONNECT
+// failure and a cancelled wait, while the trace is unambiguous. WroteHeaders
+// fires once the request head has been handed to the connection; before that
+// nothing can have reached the server. net/http's own transport always
+// reports, so with it a silent trace means "never sent" (e.g. the context was
+// already over). Only for a caller-supplied RoundTripper whose trace stays
+// silent does the SDK fall back to the error: a dial failure means "not
+// sent", anything else is treated as possibly sent.
+type sendState struct {
+	traced atomic.Bool
+	wrote  atomic.Bool
+}
+
+// tracesItself reports whether hc sends through net/http's own transport.
+func tracesItself(hc *http.Client) bool {
+	rt := hc.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	_, ok := rt.(*http.Transport)
+	return ok
+}
+
+func (s *sendState) attach(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn:      func(string) { s.traced.Store(true) },
+		WroteHeaders: func() { s.wrote.Store(true) },
+	})
+}
+
+func (s *sendState) maybeSent(hc *http.Client, err error) bool {
+	if s.traced.Load() || tracesItself(hc) {
+		return s.wrote.Load()
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return false
+	}
+	return true
+}
+
+func transportError(err error, unknown bool) error {
+	te := &TransportError{Err: err}
+	if unknown {
+		return &ResultUnknownError{TransportError: te}
+	}
+	return te
 }
 
 // bufferedBody makes a request body replayable for retries.
@@ -120,24 +260,59 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 	}
 	deadline, hasDeadline := ctx.Deadline()
 	_ = deadline
+	hc, gate := c.http, c.gate
+	if spec.long {
+		hc, gate = c.long, c.longGate
+	}
+	// A keyless client replaces a key the API refuses and sends the request
+	// once more. A body that was not buffered must be rewound for that; one
+	// that cannot be is not sent again.
+	var rewind func() error
+	replayable := spec.raw == nil || raw != nil
+	if c.oidc != nil && !replayable {
+		if s, ok := spec.raw.(io.Seeker); ok {
+			if off, err := s.Seek(0, io.SeekCurrent); err == nil {
+				rewind = func() error { _, err := s.Seek(off, io.SeekStart); return err }
+				replayable = true
+			}
+		}
+	}
+	rekeyed := false
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if raw != nil {
 			spec.raw = bytes.NewReader(raw)
 		}
+		// Before a pool slot is taken: an exchange in progress holds none.
+		key, err := c.authKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Waiting for a free connection has its own budget and is never
+		// retried: nothing has been sent, and the pool is simply full.
+		release, err := gate.acquire(ctx, c.poolTimeout)
+		if err != nil {
+			return nil, err
+		}
 		rctx, cancel := ctx, func() {}
 		if timeout > 0 {
 			rctx, cancel = context.WithTimeout(ctx, timeout)
 		}
-		req, err := c.newRequest(rctx, spec)
+		var st sendState
+		if spec.sent {
+			rctx = st.attach(rctx)
+		}
+		req, err := c.newRequest(rctx, spec, key)
 		if err != nil {
 			cancel()
+			release()
 			return nil, err
 		}
-		resp, err := c.http.Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			cancel()
-			lastErr = &TransportError{Err: err}
+			release()
+			lastErr = transportError(err, spec.sent && st.maybeSent(hc, err))
 			if ctx.Err() != nil || attempt+1 >= maxAttempts {
 				return nil, lastErr
 			}
@@ -146,13 +321,28 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			// Streaming bodies keep the per-request context alive via the response closer.
-			resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+			// The pool slot is held until the body is closed or read to its end.
+			resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() { cancel(); release() }}
 			return resp, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		cancel()
+		release()
 		lastErr = parseError(resp, body)
+		if resp.StatusCode == http.StatusUnauthorized && !rekeyed && replayable && c.oidc.renewable() {
+			// The key was revoked or expired early: one fresh exchange, one
+			// more try, which does not count as a retry.
+			rekeyed = true
+			if rewind != nil && rewind() != nil {
+				return nil, lastErr
+			}
+			if _, err := c.oidc.replace(ctx, key); err != nil {
+				return nil, err
+			}
+			attempt--
+			continue
+		}
 		if spec.honourRetryAfter && resp.StatusCode == 503 {
 			wait := 2 * time.Second
 			if e := unwrap(lastErr); e != nil && e.RetryAfter > 0 {
@@ -181,10 +371,24 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 
 type cancelOnClose struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancel func()
+	once   sync.Once
 }
 
-func (c *cancelOnClose) Close() error { err := c.ReadCloser.Close(); c.cancel(); return err }
+func (c *cancelOnClose) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if err != nil {
+		// End of the body (or a broken one): nothing more will be read.
+		c.once.Do(c.cancel)
+	}
+	return n, err
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.cancel)
+	return err
+}
 
 // doJSON performs the request and decodes a JSON answer into out (may be nil).
 func (c *Client) doJSON(ctx context.Context, spec *requestSpec, out any) error {
@@ -199,7 +403,8 @@ func (c *Client) doJSON(ctx context.Context, spec *requestSpec, out any) error {
 	}
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return &TransportError{Err: err}
+		// The request was answered, so it was sent: a lost body is "unknown".
+		return transportError(err, spec.sent)
 	}
 	if rawOut, ok := out.(*json.RawMessage); ok {
 		*rawOut = append((*rawOut)[:0], b...)
@@ -220,8 +425,63 @@ type TransportError struct{ Err error }
 func (e *TransportError) Error() string { return "sbbox: transport: " + Redact(e.Err.Error()) }
 func (e *TransportError) Unwrap() error { return e.Err }
 
-// IsTransport reports whether err is a connection / IO failure.
+// IsTransport reports whether err is a connection / IO failure. It is also
+// true for *PoolTimeoutError and *ResultUnknownError.
 func IsTransport(err error) bool { var e *TransportError; return errors.As(err, &e) }
+
+// ErrPoolTimeout is the cause of every *PoolTimeoutError (errors.Is).
+var ErrPoolTimeout = errors.New("no free connection in the pool")
+
+// PoolTimeoutError — no connection of the pool became free within the pool
+// timeout (WithPoolTimeout). Nothing was sent and the call is not retried.
+// The client is doing more at once than its pool allows: raise
+// WithPoolLimits / WithLongPoolLimits, or lower the concurrency.
+type PoolTimeoutError struct {
+	*TransportError
+	// Pool is "short" or "long"; Size its connection limit; Wait how long the
+	// call waited.
+	Pool string
+	Size int
+	Wait time.Duration
+}
+
+func (e *PoolTimeoutError) Error() string {
+	return fmt.Sprintf("sbbox: transport: no free connection in the %s pool (%d in use) after %s", e.Pool, e.Size, e.Wait)
+}
+
+// Unwrap exposes the embedded *TransportError (and through it ErrPoolTimeout).
+func (e *PoolTimeoutError) Unwrap() error { return e.TransportError }
+
+// IsPoolTimeout reports whether err is a *PoolTimeoutError.
+func IsPoolTimeout(err error) bool { var e *PoolTimeoutError; return errors.As(err, &e) }
+
+// ResultUnknownError — the connection failed after the request was sent, so
+// the outcome is not known. Returned by the calls that are never retried
+// because they have side effects (Exec, ExecStream, RunCode): the command may
+// or may not have run. Look at the sandbox before repeating it.
+type ResultUnknownError struct{ *TransportError }
+
+func (e *ResultUnknownError) Error() string {
+	return "sbbox: result unknown: " + Redact(e.Err.Error())
+}
+
+// Unwrap exposes the embedded *TransportError.
+func (e *ResultUnknownError) Unwrap() error { return e.TransportError }
+
+// IsResultUnknown reports whether err is a *ResultUnknownError.
+func IsResultUnknown(err error) bool { var e *ResultUnknownError; return errors.As(err, &e) }
+
+// IncompleteWriteError — a file write stored a different number of bytes than
+// were sent.
+type IncompleteWriteError struct {
+	Path     string
+	Expected int64
+	Written  int64
+}
+
+func (e *IncompleteWriteError) Error() string {
+	return fmt.Sprintf("sbbox: write to %s: sent %d bytes, the sandbox stored %d", e.Path, e.Expected, e.Written)
+}
 
 func validateMetadata(m map[string]string) error {
 	for k := range m {

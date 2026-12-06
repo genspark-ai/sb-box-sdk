@@ -1,6 +1,12 @@
 # SB-Box SDKs
 
-Official client libraries for the SB-Box sandbox API (`https://www.genspark.ai/api/sb-box/v1`).
+Official client libraries for [SB-Box](https://www.genspark.ai/sb-box/intro), Genspark's sandboxes for
+AI agents and code: a full virtual machine per task that starts in under a second, freezes with its
+memory intact and resumes where it left off.
+
+[Product page](https://www.genspark.ai/sb-box/intro) · [Documentation](https://www.genspark.ai/sb-box/docs) ·
+[Console and API keys](https://www.genspark.ai/sb-box) · API base `https://www.genspark.ai/api/sb-box/v1`
+
 All four expose the same surface and are published independently:
 
 | Language | Package | Directory |

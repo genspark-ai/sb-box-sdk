@@ -473,6 +473,55 @@ class MetricPoint:
 
 
 @dataclass
+class ResourceUpdate:
+    """Answer of ``grow_disk``: ``applied`` says what took effect (``diskSizeGB``: ``host+guest`` /
+    ``host`` / ``recorded``), ``pending`` what is still to come (``guest-resize`` / ``next-resume``;
+    empty when done). ``sandbox`` is the updated record."""
+
+    applied: Dict[str, Any]
+    pending: Dict[str, Any]
+    sandbox: Dict[str, Any] = field(repr=False, default_factory=dict)
+    raw: Dict[str, Any] = field(repr=False, default_factory=dict)
+
+    @property
+    def done(self) -> bool:
+        return not self.pending
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> ResourceUpdate:
+        return cls(
+            applied=dict(d.get("applied") or {}),
+            pending=dict(d.get("pending") or {}),
+            sandbox=dict(d.get("sandbox") or {}),
+            raw=d,
+        )
+
+
+@dataclass
+class Migration:
+    """Answer of ``migrate``: the templates involved and ``changed``, the list of what differed
+    (``guestImage``, ``kernel``, ``kernelParams``, ``cpuCount``, ``memoryMB``, …). An empty list
+    means nothing differed and the sandbox was not restarted."""
+
+    from_template_id: Optional[str]
+    to_template_id: Optional[str]
+    changed: List[str]
+    sandbox: Dict[str, Any] = field(repr=False, default_factory=dict)
+    raw: Dict[str, Any] = field(repr=False, default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> Migration:
+        m = d.get("migration") or {}
+        return cls(
+            from_template_id=m.get("fromTemplateId"),
+            to_template_id=m.get("toTemplateId"),
+            changed=[str(c) for c in (m.get("changed") or [])],
+            sandbox=dict(d.get("sandbox") or {}),
+            raw=d,
+        )
+
+
+@dataclass
 class NetworkConfig:
     allow_internet_access: Optional[bool] = None
     allow_out: Optional[List[str]] = None

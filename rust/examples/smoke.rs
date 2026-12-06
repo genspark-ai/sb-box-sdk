@@ -3,12 +3,14 @@
 //! ```sh
 //! SBBOX_API_KEY=gsk-... [SBBOX_BASE_URL=...] cargo run --example smoke
 //! ```
+//! In a GitHub Actions job with `permissions: id-token: write`, `SBBOX_OIDC_AUDIENCE=gsk/tr-...`
+//! runs it keyless instead (the audience of a trust rule of the account).
 //! Prints one line per step; never prints the key.
 
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use sbbox::{Client, CreateSandboxRequest, ExecEvent, ExecOptions, RunCodeOptions};
+use sbbox::{Client, CreateSandboxRequest, ExecEvent, ExecOptions, OidcToken, RunCodeOptions};
 
 fn step(name: &str, t: Instant) {
     println!("[ok] {name:<14} {:>6} ms", t.elapsed().as_millis());
@@ -23,7 +25,12 @@ async fn main() {
 }
 
 async fn run() -> sbbox::Result<()> {
-    let client = Client::from_env()?;
+    let client = match std::env::var("SBBOX_OIDC_AUDIENCE") {
+        Ok(audience) if !audience.is_empty() => {
+            Client::from_oidc(OidcToken::github_actions(audience))?
+        }
+        _ => Client::from_env()?,
+    };
     println!("base_url {}", client.base_url());
 
     let t = Instant::now();

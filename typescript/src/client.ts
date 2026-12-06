@@ -1,10 +1,11 @@
 import { SbBoxError } from './errors.js'
-import { DEFAULT_BASE_URL, ensureStringMap, Http, SDK_VERSION } from './http.js'
+import { ensureStringMap, env, Http, resolveBaseUrl, userAgent, type OutgoingRequest, type PoolLimits } from './http.js'
+import { OidcAuth, type OidcTokenSource } from './oidc.js'
 import { Sandbox } from './sandbox.js'
 import { Templates } from './templates.js'
 import type {
-  CreateSandboxOptions, Grant, GrantOptions, Limits, ListState, MetricPoint, Regions, SandboxInfo,
-  SandboxSummary, Usage, WaitOptions,
+  CreateSandboxOptions, Grant, GrantOptions, Limits, ListState, MetricPoint, MigrateOptions, Migration, Regions,
+  RequestTimeoutOption, ResourceUpdate, SandboxInfo, SandboxSummary, Usage, WaitOptions,
 } from './types.js'
 
 export interface SbBoxOptions {
@@ -20,12 +21,35 @@ export interface SbBoxOptions {
   userAgentSuffix?: string
   /** Custom fetch (tests, proxies). */
   fetch?: typeof fetch
+  /**
+   * Custom fetch for the long-running calls (`exec`, `execStream`, `runCode`, file transfer,
+   * background-command `wait` / `connect`, `pty` `connect`). Defaults to `fetch`.
+   */
+  longFetch?: typeof fetch
+  /** Added to every request. May not set `X-Api-Key` or `User-Agent`. */
+  defaultHeaders?: Record<string, string>
+  /**
+   * Called before every request, and before each retry of it, with the method, the URL and the
+   * headers about to be sent; change `req.headers` to sign the request or refresh a credential.
+   * May be async. An error thrown here fails the call as it is.
+   */
+  onRequest?: (req: OutgoingRequest) => void | Promise<void>
+  /** Short calls in flight at once (`maxConnections`, default 100). */
+  limits?: PoolLimits
+  /** Long-running calls in flight at once (`maxConnections`, default 200). */
+  longLimits?: PoolLimits
+  /**
+   * Seconds a request may wait for a free slot before it fails with `PoolTimeoutError`
+   * (default 15); `null` waits without limit.
+   */
+  poolTimeout?: number | null
 }
 
-function env(name: string): string | undefined {
-  const p = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
-  return p?.env?.[name]
-}
+/** Options of `SbBox.fromOidc`: everything but `apiKey` (the key comes from the exchange). */
+export type SbBoxOidcOptions = Omit<SbBoxOptions, 'apiKey'>
+
+/** How `fromOidc` hands its key source to the constructor; not part of the public options. */
+const KEYLESS = Symbol('sbbox.keyless')
 
 export class Sandboxes {
   constructor(private readonly http: Http) {}
@@ -41,7 +65,8 @@ export class Sandboxes {
     const ev = ensureStringMap('envVars', opts.envVars)
     if (ev) json.envVars = ev
     if (opts.network) json.network = opts.network
-    const info = await this.http.request<SandboxInfo>('/sandboxes', { method: 'POST', json, timeout: 120 })
+    if (opts.region) json.region = opts.region
+    const info = await this.http.request<SandboxInfo>('/sandboxes', { method: 'POST', json, timeout: opts.requestTimeout ?? 120 })
     return new Sandbox(this.http, info)
   }
 
@@ -71,11 +96,13 @@ export class Sandboxes {
 
   async kill(sandboxId: string): Promise<void> { return this.handle(sandboxId).kill() }
   async freeze(sandboxId: string, opts: { wait?: boolean } & WaitOptions = {}): Promise<Sandbox> { return this.handle(sandboxId).freeze(opts) }
-  async resume(sandboxId: string, opts: { timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).resume(opts) }
-  async rollback(sandboxId: string, opts: { version?: number; timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).rollback(opts) }
-  async clone(sandboxId: string, opts: { version?: number; metadata?: Record<string, string>; timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).clone(opts) }
+  async resume(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).resume(opts) }
+  async rollback(sandboxId: string, opts: { version?: number; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).rollback(opts) }
+  async clone(sandboxId: string, opts: { version?: number; metadata?: Record<string, string>; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).clone(opts) }
   async setTimeout(sandboxId: string, seconds: number): Promise<void> { return this.handle(sandboxId).setTimeout(seconds) }
-  async reset(sandboxId: string, opts: { timeout?: number } = {}): Promise<Sandbox> { return this.handle(sandboxId).reset(opts) }
+  async reset(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).reset(opts) }
+  async growDisk(sandboxId: string, diskSizeGB: number, opts: { apply?: 'now' | 'later' } = {}): Promise<ResourceUpdate> { return this.handle(sandboxId).growDisk(diskSizeGB, opts) }
+  async migrate(sandboxId: string, opts: MigrateOptions): Promise<Migration> { return this.handle(sandboxId).migrate(opts) }
   async metrics(sandboxId: string, opts: { start?: number; end?: number } = {}): Promise<MetricPoint[]> { return this.handle(sandboxId).metrics(opts) }
   async grant(sandboxId: string, userId: string, opts: GrantOptions = {}): Promise<Grant> { return this.handle(sandboxId).grant(userId, opts) }
   async grants(sandboxId: string): Promise<Grant[]> { return this.handle(sandboxId).grants() }
@@ -90,21 +117,43 @@ export class SbBox {
   private readonly http: Http
 
   constructor(opts: SbBoxOptions = {}) {
-    const apiKey = opts.apiKey ?? env('SBBOX_API_KEY') ?? env('GSK_API_KEY')
-    if (!apiKey) {
+    const keyless = (opts as { [KEYLESS]?: OidcTokenSource })[KEYLESS]
+    const apiKey = keyless !== undefined ? '' : opts.apiKey ?? env('SBBOX_API_KEY') ?? env('GSK_API_KEY')
+    if (keyless === undefined && !apiKey) {
       throw new SbBoxError({ status: 0, message: 'SB-Box API key missing: pass { apiKey } or set SBBOX_API_KEY (or GSK_API_KEY)' })
     }
     const f = opts.fetch ?? globalThis.fetch
     if (typeof f !== 'function') {
       throw new SbBoxError({ status: 0, message: 'global fetch is not available: use Node 18+ or pass { fetch }' })
     }
-    this.baseUrl = (opts.baseUrl ?? env('SBBOX_BASE_URL') ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
-    const ua = `sbbox-typescript-sdk/${SDK_VERSION} (+https://www.genspark.ai/sb-box/docs)` + (opts.userAgentSuffix ? ` ${opts.userAgentSuffix}` : '')
+    this.baseUrl = resolveBaseUrl(opts.baseUrl)
+    const ua = userAgent(opts.userAgentSuffix)
+    const auth = keyless !== undefined ? new OidcAuth(keyless, { baseUrl: this.baseUrl, fetch: f, userAgent: ua }) : undefined
     this.http = new Http({
-      apiKey, baseUrl: this.baseUrl, timeout: opts.timeout ?? 60, retries: opts.retries ?? 3, userAgent: ua, fetch: f,
+      apiKey: apiKey ?? '', auth, baseUrl: this.baseUrl, timeout: opts.timeout ?? 60, retries: opts.retries ?? 3, userAgent: ua, fetch: f,
+      ownFetch: opts.fetch !== undefined, ownLongFetch: opts.longFetch !== undefined || opts.fetch !== undefined,
+      longFetch: opts.longFetch, defaultHeaders: opts.defaultHeaders, onRequest: opts.onRequest,
+      limits: opts.limits, longLimits: opts.longLimits, poolTimeout: opts.poolTimeout,
     })
     this.templates = new Templates(this.http)
     this.sandboxes = new Sandboxes(this.http)
+  }
+
+  /**
+   * A client that needs no stored key: it trades an OIDC token for a short-lived one.
+   *
+   * `token` is the OIDC token of the workload (a CI job, a Kubernetes service account) or,
+   * better, a function that returns a fresh one — for example
+   * `() => githubActionsToken(audience)`. The token's audience must be the audience of a trust
+   * rule of the account. The key is obtained on first use, renewed shortly before it expires,
+   * and — with a function — replaced once when a request is answered `401`. With a plain string
+   * an expired key cannot be renewed: requests then fail with `OidcError`.
+   */
+  static fromOidc(token: OidcTokenSource, options: SbBoxOidcOptions = {}): SbBox {
+    if ((options as SbBoxOptions).apiKey !== undefined) {
+      throw new TypeError('fromOidc takes no apiKey: the key comes from the exchange (use new SbBox({ apiKey }) for a stored key)')
+    }
+    return new SbBox({ ...options, [KEYLESS]: token } as SbBoxOptions)
   }
 
   regions(): Promise<Regions> {

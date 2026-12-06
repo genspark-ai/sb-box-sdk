@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,18 +71,18 @@ func (sb *Sandbox) Freeze(ctx context.Context, wait bool) error {
 }
 
 // Resume brings the sandbox back (timeout seconds, 0 = unchanged).
-func (sb *Sandbox) Resume(ctx context.Context, timeout int) error {
-	return sb.adopt(sb.svc().Resume(ctx, sb.ID, timeout))
+func (sb *Sandbox) Resume(ctx context.Context, timeout int, opts ...CallOption) error {
+	return sb.adopt(sb.svc().Resume(ctx, sb.ID, timeout, opts...))
 }
 
 // Rollback restores a save point (0 = newest).
-func (sb *Sandbox) Rollback(ctx context.Context, version int) error {
-	return sb.adopt(sb.svc().Rollback(ctx, sb.ID, version, 0))
+func (sb *Sandbox) Rollback(ctx context.Context, version int, opts ...CallOption) error {
+	return sb.adopt(sb.svc().Rollback(ctx, sb.ID, version, 0, opts...))
 }
 
 // Clone creates a new sandbox from this one's save point.
-func (sb *Sandbox) Clone(ctx context.Context, version int, metadata map[string]string) (*Sandbox, error) {
-	return sb.svc().Clone(ctx, sb.ID, version, metadata)
+func (sb *Sandbox) Clone(ctx context.Context, version int, metadata map[string]string, opts ...CallOption) (*Sandbox, error) {
+	return sb.svc().Clone(ctx, sb.ID, version, metadata, opts...)
 }
 
 // SetTimeout sets the lifetime deadline in seconds (0 clears it).
@@ -87,7 +91,31 @@ func (sb *Sandbox) SetTimeout(ctx context.Context, seconds int) error {
 }
 
 // Reset reboots the sandbox from its disk.
-func (sb *Sandbox) Reset(ctx context.Context) error { return sb.adopt(sb.svc().Reset(ctx, sb.ID)) }
+func (sb *Sandbox) Reset(ctx context.Context, opts ...CallOption) error {
+	return sb.adopt(sb.svc().Reset(ctx, sb.ID, opts...))
+}
+
+// GrowDisk grows the disk to diskSizeGB (see SandboxesService.GrowDisk) and
+// updates the handle from the answer. opts nil = apply now.
+func (sb *Sandbox) GrowDisk(ctx context.Context, diskSizeGB int, opts *GrowDiskOptions) (*ResourceUpdate, error) {
+	out, err := sb.svc().GrowDisk(ctx, sb.ID, diskSizeGB, opts)
+	if err != nil {
+		return nil, err
+	}
+	_ = sb.adopt(out.Sandbox, nil)
+	return out, nil
+}
+
+// Migrate moves the sandbox onto another template, keeping its disk (see
+// SandboxesService.Migrate), and updates the handle from the answer.
+func (sb *Sandbox) Migrate(ctx context.Context, opts MigrateOptions) (*Migration, error) {
+	out, err := sb.svc().Migrate(ctx, sb.ID, opts)
+	if err != nil {
+		return nil, err
+	}
+	_ = sb.adopt(out.Sandbox, nil)
+	return out, nil
+}
 
 // Metrics returns samples (unix seconds; 0 = server default).
 func (sb *Sandbox) Metrics(ctx context.Context, start, end int64) ([]Metric, error) {
@@ -123,24 +151,80 @@ func execBody(command []string, opts *ExecOptions) (map[string]any, int) {
 
 // Exec runs a command to completion. A non-zero exit is returned in the
 // result, not as an error; only a server-side timeout is an error (408).
+//
+// With opts.OnStdout / opts.OnStderr the output is streamed: each callback
+// gets the chunks as they arrive, and the result still carries the whole
+// output. Exec is never retried; a connection lost after the request was sent
+// is a *ResultUnknownError.
 func (sb *Sandbox) Exec(ctx context.Context, command []string, opts *ExecOptions) (*CommandResult, error) {
+	if opts != nil && (opts.OnStdout != nil || opts.OnStderr != nil) {
+		return sb.execCallbacks(ctx, command, opts)
+	}
 	body, timeout := execBody(command, opts)
 	var out CommandResult
-	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second}, &out)
+	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, &out)
 	if err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// ExecStream runs a command and streams its output as events.
-func (sb *Sandbox) ExecStream(ctx context.Context, command []string, opts *ExecOptions) (*ExecStream, error) {
-	body, timeout := execBody(command, opts)
-	resp, err := sb.c.do(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/sse/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, accept: "text/event-stream"})
+func (sb *Sandbox) execCallbacks(ctx context.Context, command []string, opts *ExecOptions) (*CommandResult, error) {
+	st, err := sb.ExecStream(ctx, command, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &ExecStream{sse: newSSEReader(resp.Body)}, nil
+	defer st.Close()
+	var stdout, stderr strings.Builder
+	for ev, ok := st.Next(); ok; ev, ok = st.Next() {
+		switch ev.Kind {
+		case "stdout":
+			stdout.WriteString(ev.Data)
+			if opts.OnStdout != nil {
+				opts.OnStdout(ev.Data)
+			}
+		case "stderr":
+			stderr.WriteString(ev.Data)
+			if opts.OnStderr != nil {
+				opts.OnStderr(ev.Data)
+			}
+		case "exit":
+			return &CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: ev.ExitCode}, nil
+		case "error":
+			return nil, streamFailure(ev)
+		}
+	}
+	if err := st.Err(); err != nil {
+		return nil, err
+	}
+	return nil, transportError(errors.New("the command's output stream ended without an exit status"), true)
+}
+
+// streamFailure is the error an "error" event of a streamed command stands for.
+func streamFailure(ev ExecEvent) error {
+	msg := ev.Data
+	if msg == "" {
+		msg = "command failed"
+	}
+	detail, _ := json.Marshal(map[string]string{"error": msg, "stage": ev.Stage})
+	base := &APIError{Message: msg, Detail: detail, Fields: map[string]any{"error": msg, "stage": ev.Stage}}
+	if ev.Stage == "timeout" {
+		base.Status = http.StatusRequestTimeout
+		return &CommandTimeoutError{base}
+	}
+	return base
+}
+
+// ExecStream runs a command and streams its output as events. The command is
+// never retried; when the stream breaks before the "exit" event, Err is a
+// *ResultUnknownError.
+func (sb *Sandbox) ExecStream(ctx context.Context, command []string, opts *ExecOptions) (*ExecStream, error) {
+	body, timeout := execBody(command, opts)
+	resp, err := sb.c.do(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/sse/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, accept: "text/event-stream", long: true, sent: true})
+	if err != nil {
+		return nil, err
+	}
+	return &ExecStream{sse: newSSEReader(resp.Body), sent: true}, nil
 }
 
 // RunCode runs code in the sandbox's stateful interpreter (public base only).
@@ -166,7 +250,7 @@ func (sb *Sandbox) RunCode(ctx context.Context, code string, opts *RunCodeOption
 	}
 	body["timeout"] = timeout
 	var out CodeResult
-	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/run-code"), json: body, timeout: time.Duration(timeout+30) * time.Second}, &out)
+	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/run-code"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -181,6 +265,72 @@ type BackgroundCommand struct {
 	ExecID string `json:"execId"`
 	PID    int    `json:"pid"`
 	sb     *Sandbox
+
+	mu     sync.Mutex
+	stdout strings.Builder
+	stderr strings.Builder
+}
+
+// Stdout returns the standard output seen so far by Connect / ConnectFrom /
+// Result on this handle.
+func (b *BackgroundCommand) Stdout() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stdout.String()
+}
+
+// Stderr returns the standard error seen so far by Connect / ConnectFrom /
+// Result on this handle.
+func (b *BackgroundCommand) Stderr() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stderr.String()
+}
+
+func (b *BackgroundCommand) record(ev ExecEvent) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch ev.Kind {
+	case "stdout":
+		b.stdout.WriteString(ev.Data)
+	case "stderr":
+		b.stderr.WriteString(ev.Data)
+	}
+}
+
+// Result follows the command to its end and returns its output and exit
+// code: it attaches to the output stream (calling opts.OnStdout / OnStderr
+// per chunk), then asks for the exit status. Output produced before this
+// handle attached is only included while the server still holds it.
+func (b *BackgroundCommand) Result(ctx context.Context, opts *ResultOptions) (*CommandResult, error) {
+	if opts == nil {
+		opts = &ResultOptions{}
+	}
+	st, err := b.ConnectFrom(ctx, opts.FromSeq)
+	switch {
+	case IsNotFound(err):
+		// Already exited and no longer attachable: only the exit status is left.
+	case err != nil:
+		return nil, err
+	default:
+		for ev, ok := st.Next(); ok; ev, ok = st.Next() {
+			switch {
+			case ev.Kind == "stdout" && opts.OnStdout != nil:
+				opts.OnStdout(ev.Data)
+			case ev.Kind == "stderr" && opts.OnStderr != nil:
+				opts.OnStderr(ev.Data)
+			}
+		}
+		_ = st.Close()
+		if err := st.Err(); err != nil {
+			return nil, &TransportError{Err: err}
+		}
+	}
+	code, err := b.Wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &CommandResult{Stdout: b.Stdout(), Stderr: b.Stderr(), ExitCode: code}, nil
 }
 
 func startBody(command []string, opts *StartOptions) map[string]any {
@@ -257,7 +407,7 @@ func (b *BackgroundCommand) Wait(ctx context.Context) (int, error) {
 	var out struct {
 		ExitCode int `json:"exitCode"`
 	}
-	err := b.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: b.path("/wait"), timeout: -1}, &out)
+	err := b.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: b.path("/wait"), timeout: -1, long: true}, &out)
 	return out.ExitCode, err
 }
 
@@ -267,7 +417,8 @@ func (b *BackgroundCommand) Kill(ctx context.Context, signal int) error {
 }
 
 // Connect attaches to the command's output stream (SSE; user guide §8.3 /
-// §15.4). The stream yields "stdout" / "stderr" events carrying Seq, a "gap"
+// §15.4). The output it yields is also kept on the handle (Stdout / Stderr).
+// The stream yields "stdout" / "stderr" events carrying Seq, a "gap"
 // event when the server had to drop unread output, "error" on a server-side
 // failure, and a final "done" event once the command has exited. Detaching
 // never kills the command. A command the server already reaped answers either
@@ -279,7 +430,7 @@ func (b *BackgroundCommand) Connect(ctx context.Context) (*ExecStream, error) {
 // ConnectFrom is Connect re-attaching after fromSeq (the last Seq you
 // processed) so nothing is replayed; 0 starts from the beginning.
 func (b *BackgroundCommand) ConnectFrom(ctx context.Context, fromSeq int64) (*ExecStream, error) {
-	spec := &requestSpec{method: http.MethodGet, path: b.path("/connect"), timeout: -1, accept: "text/event-stream"}
+	spec := &requestSpec{method: http.MethodGet, path: b.path("/connect"), timeout: -1, accept: "text/event-stream", long: true}
 	if fromSeq > 0 {
 		spec.query = url.Values{"from_seq": {strconv.FormatInt(fromSeq, 10)}}
 	}
@@ -287,7 +438,7 @@ func (b *BackgroundCommand) ConnectFrom(ctx context.Context, fromSeq int64) (*Ex
 	if err != nil {
 		return nil, err
 	}
-	return &ExecStream{sse: newSSEReader(resp.Body)}, nil
+	return &ExecStream{sse: newSSEReader(resp.Body), observe: b.record}, nil
 }
 
 // Files covers the sandbox filesystem.
@@ -301,34 +452,233 @@ func fileQuery(path, user string) url.Values {
 	return q
 }
 
-// Write stores data (an io.Reader or []byte / string) at path; returns the
-// byte count written. user "" = the sandbox default user.
+// Write stores data (a []byte, a string or an io.Reader) at path; returns the
+// byte count written. user "" = the sandbox default user. An io.Reader is
+// streamed as by WriteStream. When the byte count is known it is compared
+// with what the sandbox stored (*IncompleteWriteError).
 func (f *Files) Write(ctx context.Context, path string, data any, user string) (int64, error) {
-	var r io.Reader
 	switch d := data.(type) {
-	case io.Reader:
-		r = d
 	case []byte:
-		r = bytes.NewReader(d)
+		return f.write(ctx, path, bytes.NewReader(d), int64(len(d)), false, user, 0)
 	case string:
-		r = bytes.NewReader([]byte(d))
+		return f.write(ctx, path, strings.NewReader(d), int64(len(d)), false, user, 0)
+	case io.Reader:
+		return f.WriteStream(ctx, path, d, &WriteOptions{User: user})
 	default:
 		return 0, fmt.Errorf("sbbox: Files.Write: unsupported data type %T", data)
 	}
-	var out struct {
-		Written int64 `json:"written"`
+}
+
+// WriteStream stores what r yields at path without loading it whole; returns
+// the byte count written. When the length is known — opts.Size, or detected
+// for *os.File (from its current position), *bytes.Reader, *bytes.Buffer,
+// *strings.Reader and anything else with Len() int — it is sent as
+// Content-Length and compared with what the sandbox stored
+// (*IncompleteWriteError); otherwise the body goes out chunked and nothing is
+// compared. r is not closed. File writes are never retried.
+func (f *Files) WriteStream(ctx context.Context, path string, r io.Reader, opts *WriteOptions) (int64, error) {
+	if r == nil {
+		return 0, errors.New("sbbox: Files.WriteStream: nil reader")
 	}
-	err := f.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(f.sb.ID, "/files/stream"), query: fileQuery(path, user), raw: r, timeout: 10 * time.Minute}, &out)
-	return out.Written, err
+	if opts == nil {
+		opts = &WriteOptions{}
+	}
+	size := int64(-1)
+	if n, ok := readerSize(r); ok {
+		size = n
+	}
+	if opts.Size > 0 {
+		if size >= 0 && size != opts.Size {
+			return 0, fmt.Errorf("sbbox: Files.WriteStream: Size=%d does not match the %d bytes of the reader", opts.Size, size)
+		}
+		size = opts.Size
+	}
+	return f.write(ctx, path, r, size, true, opts.User, opts.Timeout)
+}
+
+// readerSize is the number of bytes r will yield, when its type tells.
+func readerSize(r io.Reader) (int64, bool) {
+	switch v := r.(type) {
+	case *os.File:
+		fi, err := v.Stat()
+		if err != nil || !fi.Mode().IsRegular() {
+			return 0, false
+		}
+		pos, err := v.Seek(0, io.SeekCurrent)
+		if err != nil || pos > fi.Size() {
+			return 0, false
+		}
+		return fi.Size() - pos, true
+	case interface{ Len() int }:
+		return int64(v.Len()), true
+	}
+	return 0, false
+}
+
+const fileTimeout = 10 * time.Minute
+
+func (f *Files) write(ctx context.Context, path string, r io.Reader, size int64, stream bool, user string, timeout time.Duration) (int64, error) {
+	if timeout <= 0 {
+		timeout = fileTimeout
+	}
+	var out struct {
+		Written *int64 `json:"written"`
+	}
+	spec := &requestSpec{method: http.MethodPost, path: sbPath(f.sb.ID, "/files/stream"), query: fileQuery(path, user), raw: r, timeout: timeout, long: true, rawStream: stream, rawLen: size}
+	if err := f.sb.c.doJSON(ctx, spec, &out); err != nil {
+		return 0, err
+	}
+	if out.Written == nil {
+		return 0, nil
+	}
+	if size >= 0 && *out.Written != size {
+		return *out.Written, &IncompleteWriteError{Path: path, Expected: size, Written: *out.Written}
+	}
+	return *out.Written, nil
+}
+
+// WriteMany writes several files, opts.Concurrency at a time (default 4), and
+// returns the byte count of each, in the order given. The first failure
+// cancels the writes still running and is returned; the counts of the files
+// that did not complete are 0.
+func (f *Files) WriteMany(ctx context.Context, files []FileWrite, opts *WriteManyOptions) ([]int64, error) {
+	if opts == nil {
+		opts = &WriteManyOptions{}
+	}
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > len(files) {
+		workers = len(files)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	counts := make([]int64, len(files))
+	var (
+		wg       sync.WaitGroup
+		once     sync.Once
+		firstErr error
+	)
+	next := make(chan int)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				fw := files[i]
+				user := fw.User
+				if user == "" {
+					user = opts.User
+				}
+				var n int64
+				var err error
+				if r, ok := fw.Data.(io.Reader); ok {
+					n, err = f.WriteStream(ctx, fw.Path, r, &WriteOptions{User: user, Size: fw.Size})
+				} else {
+					n, err = f.Write(ctx, fw.Path, fw.Data, user)
+				}
+				counts[i] = n
+				if err != nil {
+					once.Do(func() { firstErr = err; cancel() })
+				}
+			}
+		}()
+	}
+feed:
+	for i := range files {
+		select {
+		case next <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(next)
+	wg.Wait()
+	if firstErr == nil && ctx.Err() != nil && len(files) > 0 {
+		// The caller's context ended before every file was handed out.
+		return counts, &TransportError{Err: ctx.Err()}
+	}
+	return counts, firstErr
 }
 
 // Open returns the file's body as a stream; the caller closes it.
 func (f *Files) Open(ctx context.Context, path, user string) (io.ReadCloser, error) {
-	resp, err := f.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: sbPath(f.sb.ID, "/files/stream"), query: fileQuery(path, user), retry: true, timeout: 10 * time.Minute, accept: "*/*"})
+	return f.ReadStream(ctx, path, &ReadOptions{User: user})
+}
+
+// ReadStream returns the file's body as a stream, never held in memory as a
+// whole; the caller closes it. opts nil = default user, 10 minutes.
+func (f *Files) ReadStream(ctx context.Context, path string, opts *ReadOptions) (io.ReadCloser, error) {
+	if opts == nil {
+		opts = &ReadOptions{}
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = fileTimeout
+	}
+	resp, err := f.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: sbPath(f.sb.ID, "/files/stream"), query: fileQuery(path, opts.User), retry: true, timeout: timeout, accept: "*/*", long: true})
 	if err != nil {
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// Download streams the file into dest — a local path (created or truncated)
+// or an io.Writer — and returns the byte count. A transfer that fails midway
+// leaves the partial local file in place.
+func (f *Files) Download(ctx context.Context, path string, dest any, opts *ReadOptions) (int64, error) {
+	var w io.Writer
+	var created *os.File
+	switch d := dest.(type) {
+	case string:
+		// Ask for the file first: a missing remote file must not truncate dest.
+	case io.Writer:
+		w = d
+	default:
+		return 0, fmt.Errorf("sbbox: Files.Download: unsupported dest type %T (want a path or an io.Writer)", dest)
+	}
+	rc, err := f.ReadStream(ctx, path, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+	if name, ok := dest.(string); ok {
+		if created, err = os.Create(name); err != nil {
+			return 0, err
+		}
+		w = created
+	}
+	sink := &sinkWriter{w: w}
+	n, err := io.Copy(sink, rc)
+	if created != nil {
+		if cerr := created.Close(); err == nil {
+			err = cerr
+			sink.err = cerr
+		}
+	}
+	if err != nil {
+		if sink.err != nil {
+			return n, sink.err // the local side failed
+		}
+		return n, &TransportError{Err: err}
+	}
+	return n, nil
+}
+
+// sinkWriter remembers a write error, to tell a local failure from a broken
+// download.
+type sinkWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (s *sinkWriter) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	if err != nil {
+		s.err = err
+	}
+	return n, err
 }
 
 // Read returns the file's bytes.
@@ -439,7 +789,7 @@ func (s *PtySession) Kill(ctx context.Context) error {
 
 // Connect streams the terminal's output (SSE).
 func (s *PtySession) Connect(ctx context.Context) (*PtyStream, error) {
-	resp, err := s.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: s.path("/connect"), timeout: -1, accept: "text/event-stream"})
+	resp, err := s.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: s.path("/connect"), timeout: -1, accept: "text/event-stream", long: true})
 	if err != nil {
 		return nil, err
 	}
@@ -459,9 +809,48 @@ func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
 	case "http":
 		u.Scheme = "ws"
 	}
-	hdr := http.Header{"X-Api-Key": {p.sb.c.apiKey}, "User-Agent": {p.sb.c.userAgent()}}
-	conn, err := wsDial(ctx, u.String(), hdr, p.sb.c.http)
+	c := p.sb.c
+	// A terminal holds its connection for as long as it is open: it counts
+	// against the long-running pool until Close (or the end of the stream).
+	release, err := c.longGate.acquire(ctx, c.poolTimeout)
 	if err != nil {
+		return nil, err
+	}
+	key, err := c.authKey(ctx)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	dial := func(key string) (*wsConn, error) {
+		hdr := http.Header{}
+		for k, v := range c.headers {
+			hdr.Set(k, v)
+		}
+		hdr.Set("X-Api-Key", key)
+		hdr.Set("User-Agent", c.userAgent())
+		if c.hook != nil {
+			// The hook sees the handshake as the GET request it is.
+			hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+sbPath(p.sb.ID, "/ws/pty"), nil)
+			if err != nil {
+				return nil, err
+			}
+			hreq.Header = hdr
+			if err := c.hook(hreq); err != nil {
+				return nil, fmt.Errorf("sbbox: request hook: %w", err)
+			}
+			hdr = hreq.Header
+		}
+		return wsDial(ctx, u.String(), hdr, c.long)
+	}
+	conn, err := dial(key)
+	if err != nil && IsAuthentication(err) && c.oidc.renewable() {
+		// A keyless client's key was refused: one fresh exchange, one more try.
+		if key, err = c.oidc.replace(ctx, key); err == nil {
+			conn, err = dial(key)
+		}
+	}
+	if err != nil {
+		release()
 		return nil, err
 	}
 	first := map[string]any{}
@@ -484,19 +873,24 @@ func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
 	}
 	if err := conn.writeJSON(first); err != nil {
 		conn.Close()
+		release()
 		return nil, err
 	}
-	return &PtyWS{conn: conn}, nil
+	return &PtyWS{conn: conn, release: release}, nil
 }
 
 // PtyWS is a WebSocket terminal.
-type PtyWS struct{ conn *wsConn }
+type PtyWS struct {
+	conn    *wsConn
+	release func()
+}
 
 // Next returns the next output / exit / error event; false on close.
 func (w *PtyWS) Next() (PtyEvent, bool) {
 	for {
 		msg, err := w.conn.readText()
 		if err != nil {
+			w.release()
 			return PtyEvent{}, false
 		}
 		var f struct {
@@ -512,8 +906,10 @@ func (w *PtyWS) Next() (PtyEvent, bool) {
 		case "stdout", "data":
 			return PtyEvent{Data: f.Data}, true
 		case "exit":
+			w.release()
 			return PtyEvent{Exit: true, ExitCode: f.ExitCode, Reason: "exit"}, true
 		case "error":
+			w.release()
 			return PtyEvent{Exit: true, Error: f.Error}, true
 		}
 	}
@@ -533,4 +929,4 @@ func (w *PtyWS) Resize(rows, cols int) error {
 func (w *PtyWS) Kill() error { return w.conn.writeJSON(map[string]string{"type": "kill"}) }
 
 // Close closes the connection.
-func (w *PtyWS) Close() error { return w.conn.Close() }
+func (w *PtyWS) Close() error { defer w.release(); return w.conn.Close() }

@@ -2,6 +2,8 @@ package sbbox
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -39,6 +41,9 @@ func (s *SandboxesService) Create(ctx context.Context, opts CreateOptions) (*San
 	default:
 		body["templateName"] = "base"
 	}
+	if opts.Region != "" {
+		body["region"] = opts.Region
+	}
 	if opts.Timeout > 0 {
 		body["timeout"] = opts.Timeout
 	}
@@ -55,7 +60,7 @@ func (s *SandboxesService) Create(ctx context.Context, opts CreateOptions) (*San
 		body["network"] = opts.Network
 	}
 	var info SandboxInfo
-	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: "/sandboxes", json: body, timeout: 120 * time.Second}, &info); err != nil {
+	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: "/sandboxes", json: body, timeout: bootTimeoutFor(opts.RequestTimeout)}, &info); err != nil {
 		return nil, err
 	}
 	return s.handle(&info), nil
@@ -150,31 +155,32 @@ var (
 	freezeWaitCap      = 90 * time.Second
 )
 
-// Resume brings a frozen sandbox back. timeout (seconds) 0 = unchanged.
-func (s *SandboxesService) Resume(ctx context.Context, id string, timeout int) (*SandboxInfo, error) {
+// Resume brings a frozen sandbox back. timeout (seconds) 0 = unchanged; it is
+// the sandbox's new lifetime, WithRequestTimeout is how long the call may take.
+func (s *SandboxesService) Resume(ctx context.Context, id string, timeout int, opts ...CallOption) (*SandboxInfo, error) {
 	body := map[string]any{}
 	if timeout > 0 {
 		body["timeout"] = timeout
 	}
 	var info SandboxInfo
-	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/resume"), json: body, retry: true, timeout: 120 * time.Second}, &info)
+	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/resume"), json: body, retry: true, timeout: callTimeout(opts)}, &info)
 	return &info, err
 }
 
 // Rollback restores a save point (version 0 = newest).
-func (s *SandboxesService) Rollback(ctx context.Context, id string, version, timeout int) (*SandboxInfo, error) {
+func (s *SandboxesService) Rollback(ctx context.Context, id string, version, timeout int, opts ...CallOption) (*SandboxInfo, error) {
 	body := map[string]any{"version": version}
 	if timeout > 0 {
 		body["timeout"] = timeout
 	}
 	var info SandboxInfo
-	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/rollback"), json: body, timeout: 120 * time.Second}, &info)
+	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/rollback"), json: body, timeout: callTimeout(opts)}, &info)
 	return &info, err
 }
 
 // Clone creates a new sandbox from a save point; 503 + Retry-After while the
 // clone is still starting is retried until ctx ends.
-func (s *SandboxesService) Clone(ctx context.Context, id string, version int, metadata map[string]string) (*Sandbox, error) {
+func (s *SandboxesService) Clone(ctx context.Context, id string, version int, metadata map[string]string, opts ...CallOption) (*Sandbox, error) {
 	if err := validateMetadata(metadata); err != nil {
 		return nil, err
 	}
@@ -183,7 +189,7 @@ func (s *SandboxesService) Clone(ctx context.Context, id string, version int, me
 		body["metadata"] = metadata
 	}
 	var info SandboxInfo
-	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/clone"), json: body, honourRetryAfter: true, timeout: 120 * time.Second}, &info); err != nil {
+	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/clone"), json: body, honourRetryAfter: true, timeout: callTimeout(opts)}, &info); err != nil {
 		return nil, err
 	}
 	return s.handle(&info), nil
@@ -195,10 +201,74 @@ func (s *SandboxesService) SetTimeout(ctx context.Context, id string, seconds in
 }
 
 // Reset reboots the sandbox from its disk.
-func (s *SandboxesService) Reset(ctx context.Context, id string) (*SandboxInfo, error) {
+func (s *SandboxesService) Reset(ctx context.Context, id string, opts ...CallOption) (*SandboxInfo, error) {
 	var info SandboxInfo
-	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/reset"), honourRetryAfter: true, timeout: 120 * time.Second}, &info)
+	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/reset"), honourRetryAfter: true, timeout: callTimeout(opts)}, &info)
 	return &info, err
+}
+
+// GrowDisk grows the disk to diskSizeGB (grow only; online on a running
+// sandbox). The answer says how far it got: Applied / Pending.
+func (s *SandboxesService) GrowDisk(ctx context.Context, id string, diskSizeGB int, opts *GrowDiskOptions) (*ResourceUpdate, error) {
+	body := map[string]any{"diskSizeGB": diskSizeGB}
+	if opts != nil && opts.Apply != "" {
+		if opts.Apply != "now" && opts.Apply != "later" {
+			return nil, fmt.Errorf("sbbox: GrowDisk: Apply must be \"now\" or \"later\", got %q", opts.Apply)
+		}
+		body["apply"] = opts.Apply
+	}
+	var raw json.RawMessage
+	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPatch, path: sbPath(id, "/resources"), json: body, timeout: bootTimeout}, &raw); err != nil {
+		return nil, err
+	}
+	var w struct {
+		Sandbox *SandboxInfo   `json:"sandbox"`
+		Applied map[string]any `json:"applied"`
+		Pending map[string]any `json:"pending"`
+	}
+	if err := decode(raw, &w); err != nil {
+		return nil, err
+	}
+	out := &ResourceUpdate{Applied: w.Applied, Pending: w.Pending, Sandbox: w.Sandbox, Raw: append([]byte(nil), raw...)}
+	if out.Applied == nil {
+		out.Applied = map[string]any{}
+	}
+	if out.Pending == nil {
+		out.Pending = map[string]any{}
+	}
+	return out, nil
+}
+
+// Migrate moves the sandbox onto another template, keeping its disk. It is a
+// cold boot, like Reset: processes are killed and memory is discarded. 503 +
+// Retry-After (the sandbox is busy) is retried until ctx ends. Migration lists
+// what changed; an empty list means nothing differed and nothing was restarted.
+func (s *SandboxesService) Migrate(ctx context.Context, id string, opts MigrateOptions) (*Migration, error) {
+	if (opts.TemplateID == "") == (opts.Template == "") {
+		return nil, errors.New("sbbox: Migrate: set exactly one of MigrateOptions.TemplateID and MigrateOptions.Template (a name)")
+	}
+	body := map[string]string{}
+	if opts.TemplateID != "" {
+		body["templateId"] = opts.TemplateID
+	} else {
+		body["templateName"] = opts.Template
+	}
+	var raw json.RawMessage
+	if err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(id, "/migrate"), json: body, honourRetryAfter: true, timeout: bootTimeoutFor(opts.RequestTimeout)}, &raw); err != nil {
+		return nil, err
+	}
+	var w struct {
+		Sandbox   *SandboxInfo `json:"sandbox"`
+		Migration struct {
+			From    string   `json:"fromTemplateId"`
+			To      string   `json:"toTemplateId"`
+			Changed []string `json:"changed"`
+		} `json:"migration"`
+	}
+	if err := decode(raw, &w); err != nil {
+		return nil, err
+	}
+	return &Migration{FromTemplateID: w.Migration.From, ToTemplateID: w.Migration.To, Changed: w.Migration.Changed, Sandbox: w.Sandbox, Raw: append([]byte(nil), raw...)}, nil
 }
 
 // Metrics returns samples between start and end (unix seconds; 0 = server default).

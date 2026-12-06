@@ -1,0 +1,3 @@
+# Workflows, release automation and this file run with the repository's identity
+# (publishing, end-to-end tests): a change to them needs a maintainer's review.
+/.github/ @genspark-ai/sdk-maintainers

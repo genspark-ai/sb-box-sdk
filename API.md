@@ -14,6 +14,50 @@ guide wins; fix this file.
 - `User-Agent: sbbox-<lang>-sdk/<version>` on every request.
 - Killed sandboxes answer `404 sandbox not found` everywhere, like unknown ids.
 
+## Keyless access (OIDC)
+
+A CI job or a Kubernetes workload can get an API key without storing one. The account's owner
+makes a **trust rule** (API keys settings → Trust rules; available where keyless access is
+enabled for the account): an issuer (GitHub Actions, GitLab.com, or an AKS / EKS / GKE cluster),
+the exact token subjects it trusts, and what the key may do. The rule has an `audience`
+(`gsk/tr-…`). The workload asks its platform for an OIDC token **with that audience** and
+exchanges it — on the API's origin, not under `/api/sb-box/v1`:
+
+| Method / path | Request | Response |
+|---|---|---|
+| `POST {origin}/api/oidc/exchange` | `Authorization: Bearer <OIDC token>`, no body | `201 {"status":"ok","data":{"api_key","key_id","expires_in","scopes":[…],"rule"}}` |
+
+| Status | Meaning | SDK error |
+|---|---|---|
+| `201` | key issued (`200` is accepted as success too) | — |
+| `401` | `{"detail":"token refused"}` — deliberately says nothing more: the issuer, subject, audience or lifetime did not match a rule. A `gsk/tr-…` audience that names no rule (unknown, or deleted) is also `401` | `AuthenticationError` |
+| `404` | the token's audience is not a trust rule's audience (`gsk/tr-…`), or keyless access is not available on this origin | `NotFoundError` |
+| `429` | too many exchanges, or too many unexpired keys for the rule; carries `Retry-After` | the language's general API error, with `retry_after` |
+| `503` | try again; may carry `Retry-After` | `ServerError`, with `retry_after` |
+
+`expires_in` is a whole number of seconds (10 min – 6 h, set by the rule). The key is used like
+any other (`X-Api-Key`), works only for what the rule grants, and stops working when the rule is
+deleted. A token can be exchanged more than once while it is valid. Subjects are compared
+exactly — use the `sub` the platform really puts in the token (GitHub's may carry ids:
+`repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/<branch>`).
+
+SDKs — the same rules in every language:
+- A constructor takes either a token or a function returning a fresh one, and exchanges on first
+  use. An API key given together with it is an error; API-key environment variables are not read.
+- **Renewal**: a new key is fetched when the held one has less than `min(60 s, 10 % of
+  expires_in)` left. A missing `expires_in` is taken as 3600 s.
+- **`401` on a request**: with a token function, exchange once more and repeat the request once.
+  A body that can be sent only once (a stream) is not repeated: the `401` is returned and the
+  key is renewed for the next call. The WebSocket (PTY) handshake sends the current key; where
+  the language can see a refused handshake's status (Go, Rust) it is repeated once the same way.
+- **A fixed token is exchanged once.** When its key runs out (or is answered `401`) the SDK
+  raises instead of exchanging the same token again.
+- The exchange request carries the token only: no default headers, no request hook. It is never
+  retried automatically.
+- A helper asks GitHub Actions for the job's token (`ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`,
+  `permissions: id-token: write`).
+- Neither the token nor the key is logged, shown by `repr` / `Debug`, or echoed in an error.
+
 ## Error envelope
 
 Two shapes, by route:
@@ -50,6 +94,13 @@ Retry policy (built in, configurable, default on): idempotent reads (GET) and `f
 `timeout`/`kill` retry up to 3× with jittered backoff (0.5 s, 1 s, 2 s) on connection errors and
 502/503/504; `clone` and `reset` honour `Retry-After` on 503 (default 2 s) up to the call deadline;
 `create`, `exec`, `run-code`, `commands/*`, file writes are **never** retried automatically.
+`migrate` honours `Retry-After` on 503 like `reset`. A call that is never retried and whose
+connection breaks after the request was sent (`exec`, `sse/exec`, `run-code`) surfaces a distinct
+"result unknown" error: the command may have run.
+
+Connections: short calls and long-running calls (`exec`, `sse/exec`, `run-code`, file transfer,
+`commands/*/wait`, `commands/*/connect`, `pty/*/connect`, `ws/pty`) use separate pools; waiting for a free
+connection has its own budget (default 15 s) and its own error.
 
 ## Endpoints
 
@@ -89,7 +140,7 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 
 | Method / path | Body / query | Response / notes |
 |---|---|---|
-| `POST /sandboxes` | `{templateName? | templateId?, timeout? (s, 0/omit = none), lifecycle:{onTimeout:"freeze"|"kill"}?, metadata?, envVars?, network:{allowInternetAccess?,allowOut?[],denyOut?[],allowPublicTraffic?,maskRequestHost?}?}` | record (state running). `templateName:"base"` = newest public base. Serialised per account; may wait up to 10 s |
+| `POST /sandboxes` | `{templateName? | templateId?, region? (where a templateName is looked up), timeout? (s, 0/omit = none), lifecycle:{onTimeout:"freeze"|"kill"}?, metadata?, envVars?, network:{allowInternetAccess?,allowOut?[],denyOut?[],allowPublicTraffic?,maskRequestHost?}?}` | record (state running). `templateName:"base"` = newest public base. Serialised per account; may wait up to 10 s |
 | `GET /sandboxes?state=a,b` | `state` ⊆ {starting,running,freezing,frozen,exited,failed,unknown,all}; omit = all | `{"sandboxes":[compact rows: id, template_id, state, region, portUrl, domain, cogen_id, created_at, updated_at], "hasMore": false}` |
 | `GET /sandboxes/shared` | — | `[record…]` |
 | `GET /sandboxes/{id}` | — | record |
@@ -101,6 +152,8 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 | `POST /sandboxes/{id}/timeout` | `{timeout}` (0 clears) | `{"status":"ok"}` |
 | `POST /sandboxes/{id}/reset` | — | record (running); 410 `disk_lost` → `recovery: ["resume","rollback","recreate"]` — `rollback(0)` when `versions` is non-empty |
 | `GET /sandboxes/{id}/metrics?start=&end=` | unix seconds | `[{timestamp,timestampUnix,cpuCount,cpuUsedPct,memUsed,memTotal,memCache,diskUsed,diskTotal}]` |
+| `PATCH /sandboxes/{id}/resources` | `{diskSizeGB (required, grow only), apply?: "now"|"later"}` | `{"sandbox": record, "applied": {"diskSizeGB": "host+guest"|"host"|"recorded"}, "pending": {} | {"diskSizeGB": "guest-resize"|"next-resume"}}`; 400 not larger / out of range, 409 `sb_box_spec_limit` or mid-transition |
+| `POST /sandboxes/{id}/migrate` | `{templateId | templateName}` | `{"sandbox": record, "migration": {"fromTemplateId","toTemplateId","changed":[…]}}` — cold boot keeping the disk; `changed: []` = nothing differed, no restart; 400 same template / not ready, 409 limit or busy, 410 `disk_lost`, 503 `Retry-After` |
 | `PUT/GET/DELETE /sandboxes/{id}/grants[/{userId}]` | as templates | as templates (`sandbox_id`) |
 
 ### Sandboxes — commands (frozen sandboxes auto-resume)
@@ -152,3 +205,6 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 9. `metadata` values are strings; reject non-string values client-side with a clear error.
 10. Deprecated inputs (`timeoutMs`, `version` on resume, `namespace`/`templateNamespace` on create,
     `pause`) are not exposed.
+11. `POST /timeout` sets the lifetime from now — it can shorten as well as extend; `0` clears it.
+12. Large files are streamed in both directions; when the length is known it is sent as
+    `Content-Length` and compared with `written`.

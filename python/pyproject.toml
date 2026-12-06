@@ -12,6 +12,7 @@ requires-python = ">=3.9"
 dependencies = [
     "httpx>=0.24",
 ]
+keywords = ["genspark", "sb-box", "sandbox", "code-execution", "agents", "ai-agents", "microvm"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -25,7 +26,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://www.genspark.ai/sb-box"
+Homepage = "https://www.genspark.ai/sb-box/intro"
 Repository = "https://github.com/genspark-ai/sb-box-sdk"
 Issues = "https://github.com/genspark-ai/sb-box-sdk/issues"
 Documentation = "https://www.genspark.ai/sb-box/docs"

@@ -4,12 +4,21 @@
 //	sb, err := client.Sandboxes.Create(ctx, sbbox.CreateOptions{Template: "base"})
 //	res, err := sb.Exec(ctx, []string{"echo", "hello"}, nil)
 //	defer sb.Kill(ctx)
+//
+// A CI job or a Kubernetes workload needs no stored key: NewFromOIDC
+// exchanges its OIDC token for a short-lived one.
+//
+// One Client is safe for concurrent use and is meant to be shared. Short calls
+// and long-running calls (exec, streams, run code, file transfer) use two
+// separate connection pools; see WithPoolLimits, WithLongPoolLimits and
+// WithPoolTimeout.
 package sbbox
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,10 +31,22 @@ import (
 type Client struct {
 	apiKey   string
 	baseURL  string
-	http     *http.Client
+	http     *http.Client // short calls
+	long     *http.Client // long-running calls
 	timeout  time.Duration
 	retries  int
 	uaSuffix string
+
+	headers     map[string]string
+	hook        func(*http.Request) error
+	limits      PoolLimits
+	longLimits  PoolLimits
+	poolTimeout time.Duration
+	gate        *poolGate
+	longGate    *poolGate
+	owned       []*http.Client
+	// oidc is set on a keyless client (NewFromOIDC): the key comes from it.
+	oidc *oidcAuth
 
 	Templates *TemplatesService
 	Sandboxes *SandboxesService
@@ -40,8 +61,66 @@ func WithAPIKey(key string) Option { return func(c *Client) { c.apiKey = key } }
 // WithBaseURL sets the API base URL (else SBBOX_BASE_URL, else production).
 func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = u } }
 
-// WithHTTPClient replaces the underlying *http.Client.
+// WithHTTPClient replaces the underlying *http.Client. Without
+// WithLongHTTPClient it carries the long-running calls too, and pooling is
+// the caller's: the SDK then bounds concurrency only where WithPoolLimits /
+// WithLongPoolLimits set MaxConns.
 func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.http = h } }
+
+// WithLongHTTPClient replaces the *http.Client used for long-running calls
+// (exec, exec stream, run code, file transfer, commands wait / connect, PTY
+// connect).
+func WithLongHTTPClient(h *http.Client) Option { return func(c *Client) { c.long = h } }
+
+// PoolLimits sizes one connection pool. Zero values keep the defaults.
+type PoolLimits struct {
+	// MaxConns is the number of calls that may be in flight at once
+	// (default 100 for short calls, 200 for long-running ones).
+	MaxConns int
+	// MaxIdleConns is the number of idle keep-alive connections kept
+	// (default 20).
+	MaxIdleConns int
+}
+
+const (
+	defaultMaxConns     = 100
+	defaultLongMaxConns = 200
+	defaultMaxIdleConns = 20
+	defaultPoolTimeout  = 15 * time.Second
+)
+
+// WithPoolLimits sizes the pool for short calls.
+func WithPoolLimits(l PoolLimits) Option { return func(c *Client) { c.limits = l } }
+
+// WithLongPoolLimits sizes the pool for long-running calls. A long-running
+// call holds one connection for as long as the command, stream or transfer
+// lasts, so MaxConns is the number of those that can run at once.
+func WithLongPoolLimits(l PoolLimits) Option { return func(c *Client) { c.longLimits = l } }
+
+// WithPoolTimeout bounds the wait for a free connection (default 15 s); when
+// it passes the call fails with *PoolTimeoutError and nothing is sent.
+// d <= 0 removes the bound: only the context then limits the wait.
+func WithPoolTimeout(d time.Duration) Option { return func(c *Client) { c.poolTimeout = d } }
+
+// WithDefaultHeaders adds headers to every request. X-Api-Key and User-Agent
+// belong to the SDK: naming either makes New fail.
+func WithDefaultHeaders(h map[string]string) Option {
+	return func(c *Client) {
+		if c.headers == nil {
+			c.headers = map[string]string{}
+		}
+		for k, v := range h {
+			c.headers[k] = v
+		}
+	}
+}
+
+// WithRequestHook runs hook on every request just before it is sent (each
+// retry attempt included), e.g. to add a short-lived credential or a trace
+// header. An error from the hook fails the call; nothing is sent.
+func WithRequestHook(hook func(*http.Request) error) Option {
+	return func(c *Client) { c.hook = hook }
+}
 
 // WithTimeout sets the default per-request timeout (default 60 s).
 func WithTimeout(d time.Duration) Option { return func(c *Client) { c.timeout = d } }
@@ -53,16 +132,31 @@ func WithRetries(n int) Option { return func(c *Client) { c.retries = n } }
 func WithUserAgentSuffix(s string) Option { return func(c *Client) { c.uaSuffix = s } }
 
 // New builds a Client. It fails when no API key can be found.
-func New(opts ...Option) (*Client, error) {
-	c := &Client{timeout: 60 * time.Second, retries: 3}
+func New(opts ...Option) (*Client, error) { return newClient(false, opts) }
+
+// newClient builds the client; a keyless one (NewFromOIDC) has no stored key.
+func newClient(keyless bool, opts []Option) (*Client, error) {
+	c := &Client{timeout: 60 * time.Second, retries: 3, poolTimeout: defaultPoolTimeout}
 	for _, o := range opts {
 		o(c)
 	}
-	if c.apiKey == "" {
-		c.apiKey = firstEnv("SBBOX_API_KEY", "GSK_API_KEY")
+	for k := range c.headers {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "x-api-key", "user-agent":
+			return nil, fmt.Errorf("sbbox: WithDefaultHeaders may not set %q; use WithAPIKey / WithUserAgentSuffix", k)
+		}
 	}
-	if c.apiKey == "" {
-		return nil, errors.New("sbbox: no API key: pass sbbox.WithAPIKey or set SBBOX_API_KEY (or GSK_API_KEY)")
+	if keyless {
+		if c.apiKey != "" {
+			return nil, errors.New("sbbox: WithAPIKey does not go with an OIDC token: the key comes from the exchange")
+		}
+	} else {
+		if c.apiKey == "" {
+			c.apiKey = firstEnv("SBBOX_API_KEY", "GSK_API_KEY")
+		}
+		if c.apiKey == "" {
+			return nil, errors.New("sbbox: no API key: pass sbbox.WithAPIKey or set SBBOX_API_KEY (or GSK_API_KEY)")
+		}
 	}
 	if c.baseURL == "" {
 		c.baseURL = firstEnv("SBBOX_BASE_URL")
@@ -74,12 +168,72 @@ func New(opts ...Option) (*Client, error) {
 	if _, err := url.Parse(c.baseURL); err != nil {
 		return nil, err
 	}
+	// Short calls and long-running calls ride separate pools, so a burst of
+	// long commands cannot keep the short calls waiting for a connection.
+	shortOwned, longOwned := c.http == nil, c.long == nil && c.http == nil
 	if c.http == nil {
-		c.http = &http.Client{}
+		c.http = &http.Client{Transport: newTransport(c.limits)}
+		c.owned = append(c.owned, c.http)
 	}
+	if c.long == nil {
+		if shortOwned {
+			c.long = &http.Client{Transport: newTransport(c.longLimits)}
+			c.owned = append(c.owned, c.long)
+		} else {
+			c.long = c.http
+		}
+	}
+	c.gate = gateFor("short", c.limits.MaxConns, shortOwned, defaultMaxConns)
+	c.longGate = gateFor("long", c.longLimits.MaxConns, longOwned, defaultLongMaxConns)
 	c.Templates = &TemplatesService{c: c}
 	c.Sandboxes = &SandboxesService{c: c}
 	return c, nil
+}
+
+// newTransport is the SDK's own connection pool: the process defaults (proxy
+// from the environment, HTTP/2, dial and TLS timeouts) with the idle limit of
+// the pool. The in-flight bound is the poolGate, not MaxConnsPerHost.
+func newTransport(l PoolLimits) *http.Transport {
+	var t *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = dt.Clone()
+	} else {
+		t = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	idle := l.MaxIdleConns
+	if idle <= 0 {
+		idle = defaultMaxIdleConns
+	}
+	t.MaxIdleConns = idle
+	t.MaxIdleConnsPerHost = idle
+	return t
+}
+
+// gateFor returns the in-flight bound of a pool: the explicit limit, else the
+// default for a pool the SDK built, else none (the caller owns pooling).
+func gateFor(name string, explicit int, owned bool, def int) *poolGate {
+	switch {
+	case explicit > 0:
+		return newPoolGate(name, explicit)
+	case owned:
+		return newPoolGate(name, def)
+	}
+	return nil
+}
+
+// Close releases the idle connections of the pools the SDK created. The
+// client stays usable; clients passed with WithHTTPClient / WithLongHTTPClient
+// are left alone.
+func (c *Client) Close() {
+	for _, h := range c.owned {
+		h.CloseIdleConnections()
+	}
 }
 
 func firstEnv(keys ...string) string {

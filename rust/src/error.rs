@@ -135,6 +135,35 @@ pub enum Error {
     /// Transport-level failure (DNS, TLS, timeout, connection reset) or a malformed response.
     #[error("transport error: {0}")]
     Transport(String),
+    /// No free connection became available within the client's `pool_timeout`; nothing was
+    /// sent. The client is doing more at once than its pool allows: raise
+    /// `ClientBuilder::limits` / `long_limits`, or lower the concurrency. Never retried.
+    /// Counts as a transport error ([`Error::is_transport`]).
+    #[error("pool timeout: {0}")]
+    PoolTimeout(String),
+    /// The connection failed after the request was sent, so the outcome is not known.
+    /// Returned by calls that are never retried because they have side effects (`exec`,
+    /// `exec_stream`, `exec_with`, `run_code`): the command may or may not have run. Check the
+    /// sandbox before repeating it. Counts as a transport error ([`Error::is_transport`]).
+    #[error("result unknown: {0}")]
+    ResultUnknown(String),
+    /// A file write stored a different number of bytes than were sent.
+    #[error("write to {path}: sent {expected} bytes, the sandbox stored {written}")]
+    IncompleteWrite {
+        path: String,
+        expected: u64,
+        written: u64,
+    },
+    /// A local file could not be read or written (`files().upload` / `download`).
+    #[error("local i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A streamed command (`exec_with`) reported a failure other than a timeout through an
+    /// `error` event; `stage` names where it happened.
+    #[error("command failed: {message}")]
+    Command {
+        message: String,
+        stage: Option<String>,
+    },
     /// A template build finished with status `error`.
     #[error("template build failed: {build_error}")]
     TemplateBuild {
@@ -144,12 +173,46 @@ pub enum Error {
     /// A `wait`-style call exceeded its deadline.
     #[error("timed out waiting for {what}")]
     WaitTimeout { what: String },
+    /// Keyless access: the OIDC token could not be obtained, or no key can be had for it
+    /// (see [`crate::Client::from_oidc`]).
+    #[error("oidc: {0}")]
+    Oidc(String),
     /// Client-side configuration problem (missing key, bad URL, non-string metadata…).
     #[error("configuration error: {0}")]
     Config(String),
 }
 
 impl Error {
+    /// Append `hint` to the message of an API-originated error.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        if let Some(body) = self.body_mut() {
+            body.message = format!("{} ({hint})", body.message);
+        }
+        self
+    }
+
+    fn body_mut(&mut self) -> Option<&mut ApiErrorBody> {
+        match self {
+            Error::Validation { body, .. }
+            | Error::Authentication { body }
+            | Error::InsufficientCredits { body, .. }
+            | Error::PlanRequired { body, .. }
+            | Error::Forbidden { body }
+            | Error::NotFound { body }
+            | Error::RegionRetired { body, .. }
+            | Error::CommandTimeout { body, .. }
+            | Error::Limit { body, .. }
+            | Error::InterpreterUnavailable { body }
+            | Error::Conflict { body }
+            | Error::DiskLost { body, .. }
+            | Error::MemoryExpired { body, .. }
+            | Error::ClientDisconnected { body }
+            | Error::InterpreterStartFailed { body }
+            | Error::Server { body } => Some(body.as_mut()),
+            _ => None,
+        }
+    }
+
     /// The API body for API-originated variants.
     pub fn body(&self) -> Option<&ApiErrorBody> {
         match self {
@@ -193,8 +256,25 @@ impl Error {
         matches!(self, Error::NotFound { .. } | Error::RegionRetired { .. })
     }
 
+    /// True for failures that produced no HTTP response: [`Error::Transport`],
+    /// [`Error::PoolTimeout`] and [`Error::ResultUnknown`].
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            Error::Transport(_) | Error::PoolTimeout(_) | Error::ResultUnknown(_)
+        )
+    }
+
     pub(crate) fn transport(e: impl fmt::Display) -> Self {
         Error::Transport(redact(&e.to_string()))
+    }
+
+    /// [`Error::Transport`] becomes [`Error::ResultUnknown`]; everything else is unchanged.
+    pub(crate) fn into_result_unknown(self) -> Self {
+        match self {
+            Error::Transport(m) => Error::ResultUnknown(m),
+            other => other,
+        }
     }
 
     /// Build the right variant from a parsed response.

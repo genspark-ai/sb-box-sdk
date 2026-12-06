@@ -1,5 +1,10 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { createReadStream, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable, Writable } from 'node:stream'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  IncompleteWriteError, PoolTimeoutError, ResultUnknownError,
   AuthenticationError, ClientDisconnectedError, CommandTimeoutError, ConflictError, DiskLostError, ForbiddenError,
   InsufficientCreditsError, InterpreterStartFailedError, InterpreterUnavailableError, LimitError, MemoryExpiredError,
   NotFoundError, PlanRequiredError, RegionRetiredError, SbBox, SbBoxConnectionError, SbBoxError, ServerError,
@@ -28,6 +33,8 @@ beforeEach(() => {
   mock.state.buildOutcome = 'ready'
   mock.state.files.clear()
   mock.state.killed.clear()
+  mock.state.migrateRetries = 0
+  mock.state.writtenOverride = null
 })
 
 const last = () => mock.state.requests.at(-1)!
@@ -450,5 +457,477 @@ describe('sse parser', () => {
       { event: 'stdout', data: 'a\nb', id: '1' },
       { event: 'exit', data: '{"x":1}', id: undefined },
     ])
+  })
+})
+
+// ---------- 0.2: transport options, streaming files, growDisk / migrate, callback exec, result-unknown ----------
+
+const realFetch: typeof fetch = (u, i) => globalThis.fetch(u, i)
+const method = (i?: RequestInit) => i?.method ?? 'GET'
+const pathOf = (u: Parameters<typeof fetch>[0]) => new URL(String(u)).pathname.replace(/^.*\/sbx-1/, '')
+/** A fetch that never answers until its signal aborts. */
+const hang: typeof fetch = (_u, i) => new Promise((_, rej) => i?.signal?.addEventListener('abort', () => rej(i.signal!.reason)))
+/** GETs reach the mock; everything else fails with `err()`. */
+const failing = (err: () => unknown): typeof fetch => (u, i) => (method(i) === 'GET' ? realFetch(u, i) : Promise.reject(err()))
+const connectRefused = () => new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' }) })
+const resetByPeer = () => new TypeError('fetch failed', { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })
+
+describe('transport options', () => {
+  it('defaultHeaders ride every request', async () => {
+    const c = new SbBox({ apiKey: KEY, baseUrl: mock.url, defaultHeaders: { 'X-Trace': 't-1', accept: 'text/plain' } })
+    await (await c.sandboxes.get('sbx-1')).exec('echo hi')
+    expect(mock.state.requests.map((r) => r.headers['x-trace'])).toEqual(['t-1', 't-1'])
+    expect(last().headers['x-api-key']).toBe(KEY)
+    expect(last().headers.accept).toBe('application/json') // the SDK's own headers win
+  })
+
+  it.each(['X-Api-Key', 'user-agent'])('defaultHeaders cannot replace %s', (name) => {
+    expect(() => new SbBox({ apiKey: KEY, defaultHeaders: { [name]: 'x' } })).toThrow(/defaultHeaders/)
+    expect(() => new SbBox({ apiKey: KEY, defaultHeaders: { [name]: 'x' } })).toThrow(TypeError)
+  })
+
+  it('onRequest runs on every request and on every retry, sync or async', async () => {
+    let n = 0
+    const seen: string[] = []
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url,
+      onRequest: async (req) => {
+        await Promise.resolve()
+        seen.push(`${req.method} ${new URL(req.url).pathname.split('/v1')[1]}`)
+        req.headers['X-Stamp'] = String(++n)
+      },
+    })
+    const s = await c.sandboxes.get('sbx-1')
+    await s.files.list('/tmp')
+    expect(mock.state.requests.map((r) => r.headers['x-stamp'])).toEqual(['1', '2'])
+    expect(seen).toEqual(['GET /sandboxes/sbx-1', 'GET /sandboxes/sbx-1/files/list'])
+    const sync = new SbBox({ apiKey: KEY, baseUrl: mock.url, onRequest: (req) => { req.headers['X-Stamp'] = 's' } })
+    await sync.regions()
+    expect(last().headers['x-stamp']).toBe('s')
+    // one stamp per attempt, each on a fresh copy of the headers
+    mock.state.requests.length = 0
+    mock.state.flakyGets = 1
+    await (c as unknown as { http: Http }).http.request('/errors/flaky', { retry: true })
+    expect(mock.state.requests.map((r) => r.headers['x-stamp'])).toEqual(['3', '4'])
+  })
+
+  it('an error thrown by onRequest fails the call as it is and frees the slot', async () => {
+    let fail = true
+    const c = new SbBox({ apiKey: KEY, baseUrl: mock.url, limits: { maxConnections: 1 }, onRequest: () => { if (fail) throw new RangeError('no token') } })
+    await expect(c.regions()).rejects.toBeInstanceOf(RangeError)
+    expect(mock.state.requests).toHaveLength(0)
+    fail = false
+    expect((await c.regions()).default).toBe('westus2')
+  })
+
+  it('a full budget fails fast with PoolTimeoutError: nothing sent, never retried', async () => {
+    let calls = 0
+    let go = () => {}
+    const gate = new Promise<void>((r) => { go = r })
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url, limits: { maxConnections: 1 }, poolTimeout: 0.05,
+      fetch: async (u, i) => { calls++; await gate; return realFetch(u, i) },
+    })
+    const first = c.sandboxes.get('sbx-1') // holds the only short slot
+    const e = await c.sandboxes.get('sbx-1').catch((x: unknown) => x) // a GET: retried on other transport errors
+    expect(e).toBeInstanceOf(PoolTimeoutError)
+    expect(e).toBeInstanceOf(SbBoxConnectionError)
+    expect((e as Error).message).toMatch(/no free connection within 0\.05s/)
+    expect(calls).toBe(1)
+    go()
+    expect((await first).id).toBe('sbx-1')
+    expect((await c.sandboxes.get('sbx-1')).id).toBe('sbx-1') // the slot came back
+  })
+
+  it('your own fetch owns pooling: no budget unless a limit is set', async () => {
+    let go = () => {}
+    const gate = new Promise<void>((r) => { go = r })
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url, poolTimeout: 0.05,
+      fetch: async (u, i) => { await gate; return realFetch(u, i) },
+    })
+    // More calls than either default budget (100 short / 200 long), all held open past poolTimeout.
+    const calls = Array.from({ length: 130 }, () => c.sandboxes.get('sbx-1').then((s) => s.id, (e: unknown) => e))
+    await new Promise((r) => setTimeout(r, 120))
+    go()
+    expect((await Promise.all(calls)).filter((r) => r !== 'sbx-1')).toEqual([])
+  })
+
+  it('short and long-running calls have separate budgets', async () => {
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url, limits: { maxConnections: 1 }, longLimits: { maxConnections: 1 }, poolTimeout: 0.05, retries: 0, timeout: 0.5,
+      fetch: (u, i) => (String(u).endsWith('/regions') ? hang(u, i) : realFetch(u, i)),
+    })
+    const s = await c.sandboxes.get('sbx-1')
+    const stuck = c.regions().catch((e: unknown) => e) // takes the short slot
+    await expect(c.limits()).rejects.toBeInstanceOf(PoolTimeoutError)
+    expect((await s.exec('echo hi')).exitCode).toBe(0) // the long budget is untouched
+    expect(await stuck).toBeInstanceOf(SbBoxConnectionError)
+    expect((await c.limits()).plan).toBe('plus') // and the short slot came back
+  })
+
+  it('a waiting request gets the slot as soon as it is free', async () => {
+    let inFlight = 0
+    let peak = 0
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url, limits: { maxConnections: 2 },
+      fetch: async (u, i) => {
+        peak = Math.max(peak, ++inFlight)
+        await new Promise((r) => setTimeout(r, 10))
+        try { return await realFetch(u, i) } finally { inFlight-- }
+      },
+    })
+    const rs = await Promise.all(Array.from({ length: 7 }, () => c.regions()))
+    expect(rs).toHaveLength(7)
+    expect(peak).toBe(2)
+  })
+
+  it('a stream holds its slot until it ends or is cancelled', async () => {
+    const c = new SbBox({ apiKey: KEY, baseUrl: mock.url, longLimits: { maxConnections: 1 }, poolTimeout: 0.05 })
+    const s = await c.sandboxes.get('sbx-1')
+    mock.state.files.set('/big', Buffer.alloc(4 * 1024 * 1024, 1))
+    const it1 = s.files.readStream('/big')
+    expect((await it1.next()).done).toBe(false) // stream open, not finished
+    await expect(s.exec('echo hi')).rejects.toBeInstanceOf(PoolTimeoutError)
+    await it1.return(undefined) // cancelled: the slot is back
+    expect((await s.exec('echo hi')).exitCode).toBe(0)
+    for await (const _e of s.execStream(['echo'])) { /* read to the end */ }
+    for await (const _e of s.execStream(['echo'])) break // left early
+    expect((await s.exec('echo hi')).exitCode).toBe(0)
+  })
+
+  it('limits and poolTimeout are validated', () => {
+    expect(() => new SbBox({ apiKey: KEY, limits: { maxConnections: 0 } })).toThrow(TypeError)
+    expect(() => new SbBox({ apiKey: KEY, longLimits: { maxConnections: Number.NaN } })).toThrow(/longLimits/)
+    expect(() => new SbBox({ apiKey: KEY, poolTimeout: -1 })).toThrow(/poolTimeout/)
+    expect(() => new SbBox({ apiKey: KEY, limits: { maxConnections: Infinity }, poolTimeout: null })).not.toThrow()
+  })
+
+  it('long-running calls use longFetch', async () => {
+    const short = new Set<string>()
+    const long = new Set<string>()
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url,
+      fetch: (u, i) => { short.add(pathOf(u)); return realFetch(u, i) },
+      longFetch: (u, i) => { long.add(pathOf(u)); return realFetch(u, i) },
+    })
+    const s = await c.sandboxes.get('sbx-1')
+    await s.exec('echo hi')
+    for await (const _e of s.execStream('echo hi')) { /* drain */ }
+    await s.exec('echo hi', { onStdout: () => undefined })
+    await s.files.write('/tmp/a', 'x')
+    await s.files.read('/tmp/a')
+    for await (const _c of s.files.readStream('/tmp/a')) { /* drain */ }
+    await s.runCode('1+1')
+    const bg = await s.commands.start('sleep 1')
+    await bg.wait()
+    for await (const _e of bg.connect()) { /* drain */ }
+    const p = await s.pty.open()
+    for await (const _e of p.connect()) { /* drain */ }
+    await s.setTimeout(60)
+    await s.files.list('/tmp')
+    expect([...long].sort()).toEqual(['/commands/bg-1/connect', '/commands/bg-1/wait', '/exec', '/files/stream', '/pty/pty-1/connect', '/run-code', '/sse/exec'])
+    expect([...short].sort()).toEqual(['', '/commands/start', '/files/list', '/pty', '/timeout'])
+  })
+
+  it.each(['create', 'resume', 'rollback', 'clone', 'reset', 'migrate'] as const)('%s takes a requestTimeout (default 120 s)', async (call) => {
+    const s = await sb.sandboxes.get('sbx-1')
+    const run = (requestTimeout?: number) => {
+      if (call === 'create') return sb.sandboxes.create({ requestTimeout })
+      if (call === 'migrate') return s.migrate({ templateId: 'tpl-new', requestTimeout })
+      return s[call]({ requestTimeout })
+    }
+    const spy = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      await run(200)
+      expect(spy.mock.calls.map((c) => c[1])).toContain(200_000)
+      expect(spy.mock.calls.map((c) => c[1])).not.toContain(120_000)
+      spy.mockClear()
+      await run()
+      expect(spy.mock.calls.map((c) => c[1])).toContain(120_000)
+    } finally {
+      spy.mockRestore()
+    }
+    const slow = new SbBox({ apiKey: KEY, baseUrl: mock.url, retries: 0, fetch: (u, i) => (method(i) === 'GET' ? realFetch(u, i) : hang(u, i)) })
+    const h = await slow.sandboxes.get('sbx-1')
+    const e = await (call === 'create' ? slow.sandboxes.create({ requestTimeout: 0.03 })
+      : call === 'migrate' ? h.migrate({ template: 'x', requestTimeout: 0.03 })
+        : h[call]({ requestTimeout: 0.03 })).catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(SbBoxConnectionError)
+    expect((e as Error).message).toMatch(/timed out after 0\.03s/)
+  })
+})
+
+describe('result unknown', () => {
+  const handle = async (f: typeof fetch) => new SbBox({ apiKey: KEY, baseUrl: mock.url, retries: 0, fetch: f }).sandboxes.get('sbx-1')
+
+  it.each(['exec', 'runCode', 'execStream', 'exec with callbacks'])('%s: a connection lost after sending is ResultUnknownError', async (call) => {
+    for (const err of [resetByPeer, () => new TypeError('terminated')]) {
+      const s = await handle(failing(err))
+      const e = await (async () => {
+        if (call === 'exec') await s.exec('make install')
+        else if (call === 'runCode') await s.runCode('x = 1')
+        else if (call === 'execStream') for await (const _e of s.execStream('make install')) { /* drain */ }
+        else await s.exec('make install', { onStdout: () => undefined })
+      })().catch((x: unknown) => x)
+      expect(e).toBeInstanceOf(ResultUnknownError)
+      expect(e).toBeInstanceOf(SbBoxConnectionError)
+      expect((e as { cause?: unknown }).cause).toBeInstanceOf(TypeError)
+    }
+  })
+
+  it('a connection never made is a plain connection error', async () => {
+    const s = await handle(failing(connectRefused))
+    for (const run of [() => s.exec('make install'), () => s.runCode('x'), () => s.exec('x', { onStderr: () => undefined })]) {
+      const e = await run().catch((x: unknown) => x)
+      expect(e).toBeInstanceOf(SbBoxConnectionError)
+      expect(e).not.toBeInstanceOf(ResultUnknownError)
+    }
+  })
+
+  it('other calls keep the plain connection error', async () => {
+    const s = await handle(failing(resetByPeer))
+    const e = await s.setTimeout(60).catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(SbBoxConnectionError)
+    expect(e).not.toBeInstanceOf(ResultUnknownError)
+  })
+
+  it('a request timeout on exec is result-unknown too', async () => {
+    const s = await handle((u, i) => (method(i) === 'GET' ? realFetch(u, i) : hang(u, i)))
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void) => { queueMicrotask(fn); return 0 }) as unknown as typeof setTimeout)
+    const e = await s.exec('sleep 1', { timeout: 1 }).catch((x: unknown) => x).finally(() => spy.mockRestore())
+    expect(e).toBeInstanceOf(ResultUnknownError)
+    expect((e as Error).message).toMatch(/timed out after 31s/)
+  })
+
+  it('against real sockets: a dropped connection vs. a refused one', async () => {
+    const s = await sb.sandboxes.get('sbx-1')
+    expect(await s.exec(['drop']).catch((x: unknown) => x)).toBeInstanceOf(ResultUnknownError)
+    const seen: string[] = []
+    const mid = await s.exec(['drop'], { onStdout: (d) => { seen.push(d) } }).catch((x: unknown) => x) // breaks mid-stream
+    expect(mid).toBeInstanceOf(ResultUnknownError)
+    expect(seen).toEqual(['partial'])
+    const closed = await startMock() // a port nothing listens on any more
+    await closed.close()
+    const port = new URL(closed.url).port
+    const refused = await handle((u, i) => (method(i) === 'GET' ? realFetch(u, i) : realFetch(String(u).replace(/:\d+\//, `:${port}/`), i)))
+    const e = await refused.exec('echo hi').catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(SbBoxConnectionError)
+    expect(e).not.toBeInstanceOf(ResultUnknownError)
+  })
+})
+
+describe('files: streaming', () => {
+  let dir: string
+  beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'sbbox-sdk-')) })
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+
+  it('write streams a Node Readable with its length', async () => {
+    const src = join(dir, 'big.bin')
+    writeFileSync(src, Buffer.from('ab'.repeat(1_500_000)))
+    const s = await sb.sandboxes.get('sbx-1')
+    expect(await s.files.write('/data/big.bin', createReadStream(src, { start: 2 }), { size: statSync(src).size - 2 })).toBe(2_999_998)
+    expect(last().headers['content-length']).toBe('2999998')
+    expect(last().headers['content-type']).toBe('application/octet-stream')
+    expect(last().headers['transfer-encoding']).toBeUndefined()
+    expect(mock.state.files.get('/data/big.bin')!.equals(readFileSync(src).subarray(2))).toBe(true)
+    expect(await s.files.write('/data/r', Readable.from([Buffer.from('he'), Buffer.from('llo')]))).toBe(5)
+    expect(last().headers['transfer-encoding']).toBe('chunked')
+  })
+
+  it('write streams iterables, async iterables, web streams and Blobs', async () => {
+    const s = await sb.sandboxes.get('sbx-1')
+    const enc = (t: string) => new TextEncoder().encode(t)
+    expect(await s.files.write('/a', [enc('he'), enc('llo')])).toBe(5)
+    expect(last().headers['transfer-encoding']).toBe('chunked')
+    expect(mock.state.files.get('/a')!.toString()).toBe('hello')
+    expect(await s.files.write('/b', [enc('he'), enc('llo')], { size: 5 })).toBe(5)
+    expect(last().headers['content-length']).toBe('5')
+    async function* gen() { yield enc('he'); yield enc('llo') }
+    expect(await s.files.write('/c', gen(), { user: 'root' })).toBe(5)
+    expect(last().query.get('user')).toBe('root')
+    expect(mock.state.files.get('/c')!.toString()).toBe('hello')
+    const web = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc('xy')); c.enqueue(enc('z')); c.close() } })
+    expect(await s.files.write('/d', web)).toBe(3)
+    expect(mock.state.files.get('/d')!.toString()).toBe('xyz')
+    expect(await s.files.write('/e', new Blob(['blob ', 'data']))).toBe(9)
+    expect(last().headers['content-length']).toBe('9')
+    expect(last().headers['content-type']).toBe('application/octet-stream')
+    expect(mock.state.files.get('/e')!.toString()).toBe('blob data')
+  })
+
+  it('write checks what the sandbox stored', async () => {
+    mock.state.writtenOverride = 2
+    const s = await sb.sandboxes.get('sbx-1')
+    const e = await s.files.write('/a', 'hello').catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(IncompleteWriteError)
+    expect(e).toBeInstanceOf(SbBoxError)
+    expect([(e as IncompleteWriteError).expected, (e as IncompleteWriteError).written, (e as IncompleteWriteError).path]).toEqual([5, 2, '/a'])
+    await expect(s.files.write('/a', new Blob(['hello']))).rejects.toBeInstanceOf(IncompleteWriteError)
+    await expect(s.files.write('/a', [new Uint8Array(5)], { size: 5 })).rejects.toBeInstanceOf(IncompleteWriteError)
+    expect(await s.files.write('/a', [new Uint8Array(5)])).toBe(2) // length unknown: nothing to compare
+    await expect(s.files.write('/a', 'hello', { size: 4 })).rejects.toThrow(/size=4/)
+    await expect(s.files.write('/a', new Blob(['hello']), { size: 4 })).rejects.toThrow(RangeError)
+    await expect(s.files.write('/a', 5 as unknown as string)).rejects.toThrow(TypeError)
+  })
+
+  it('writeMany keeps input order and bounds the concurrency', async () => {
+    let inFlight = 0
+    let peak = 0
+    const c = new SbBox({
+      apiKey: KEY, baseUrl: mock.url,
+      longFetch: async (u, i) => {
+        peak = Math.max(peak, ++inFlight)
+        await new Promise((r) => setTimeout(r, 5))
+        try { return await realFetch(u, i) } finally { inFlight-- }
+      },
+    })
+    const s = await c.sandboxes.get('sbx-1')
+    expect(await s.files.writeMany({ '/a': 'x', '/b': new Uint8Array(2) })).toEqual([1, 2])
+    expect(await s.files.writeMany([['/c', new Blob(['123'])]], { user: 'root' })).toEqual([3])
+    expect(last().query.get('user')).toBe('root')
+    expect([...mock.state.files.keys()].sort()).toEqual(['/a', '/b', '/c'])
+    expect(peak).toBeLessThanOrEqual(2)
+    peak = 0
+    const many = Array.from({ length: 12 }, (_, i) => [`/m/${i}`, 'x'.repeat(i)] as const)
+    expect(await s.files.writeMany(many)).toEqual(many.map((_, i) => i))
+    expect(peak).toBe(4)
+    peak = 0
+    expect(await s.files.writeMany(new Map(many), { concurrency: 2 })).toEqual(many.map((_, i) => i))
+    expect(peak).toBe(2)
+    expect(await s.files.writeMany({})).toEqual([])
+    mock.state.writtenOverride = 99
+    await expect(s.files.writeMany(many)).rejects.toBeInstanceOf(IncompleteWriteError)
+  })
+
+  it('readStream and download', async () => {
+    const big = Buffer.from('0123456789'.repeat(300_000))
+    mock.state.files.set('/big', big)
+    const s = await sb.sandboxes.get('sbx-1')
+    const chunks: Uint8Array[] = []
+    for await (const c of s.files.readStream('/big')) chunks.push(c)
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(Buffer.concat(chunks).equals(big)).toBe(true)
+    const out = join(dir, 'out.bin')
+    expect(await s.files.download('/big', out)).toBe(big.length)
+    expect(readFileSync(out).equals(big)).toBe(true)
+    const parts: Buffer[] = []
+    let ended = false
+    const sink = new Writable({ highWaterMark: 1024, write(c, _e, cb) { parts.push(Buffer.from(c)); setImmediate(cb) }, final(cb) { ended = true; cb() } })
+    expect(await s.files.download('/big', sink, { user: 'root' })).toBe(big.length)
+    expect(last().query.get('user')).toBe('root')
+    await new Promise((r) => sink.end(r))
+    expect(Buffer.concat(parts).equals(big)).toBe(true)
+    expect(ended).toBe(true) // only because the test ended it: download leaves the stream open
+    let n = 0
+    const web = new WritableStream<Uint8Array>({ write(c) { n += c.length } })
+    expect(await s.files.download('/big', web)).toBe(big.length)
+    expect(n).toBe(big.length)
+    expect(web.locked).toBe(false)
+    await expect((async () => { for await (const _c of s.files.readStream('/missing')) { /* none */ } })()).rejects.toBeInstanceOf(NotFoundError)
+    await expect(s.files.download('/missing', join(dir, 'never.bin'))).rejects.toBeInstanceOf(NotFoundError)
+    expect(() => statSync(join(dir, 'never.bin'))).toThrow() // nothing created for a failed request
+  })
+})
+
+describe('resources / migrate / region', () => {
+  it('growDisk', async () => {
+    const s = await sb.sandboxes.get('sbx-1')
+    const r = await s.growDisk(40)
+    expect(last().method).toBe('PATCH')
+    expect(last().path.endsWith('/sandboxes/sbx-1/resources')).toBe(true)
+    expect(last().json).toEqual({ diskSizeGB: 40 })
+    expect(r.done).toBe(true)
+    expect(r.applied).toEqual({ diskSizeGB: 'host+guest' })
+    expect(r.sandbox?.diskSizeGB).toBe(40)
+    expect(s.info.diskSizeGB).toBe(40)
+    const later = await sb.sandboxes.growDisk('sbx-1', 60, { apply: 'later' })
+    expect(last().json).toEqual({ diskSizeGB: 60, apply: 'later' })
+    expect(later.done).toBe(false)
+    expect(later.pending).toEqual({ diskSizeGB: 'guest-resize' })
+    expect(later.raw.applied).toEqual({ diskSizeGB: 'recorded' })
+    await expect(s.growDisk(40, { apply: 'soon' as 'now' })).rejects.toThrow(TypeError)
+  })
+
+  it('migrate waits out Retry-After and updates the handle', async () => {
+    mock.state.migrateRetries = 1
+    const s = await sb.sandboxes.get('sbx-1')
+    const m = await s.migrate({ templateId: 'tpl-new' })
+    expect(mock.state.requests.filter((r) => r.path.endsWith('/migrate'))).toHaveLength(2)
+    expect(last().json).toEqual({ templateId: 'tpl-new' })
+    expect([m.fromTemplateId, m.toTemplateId, m.changed]).toEqual(['tpl-base', 'tpl-new', ['guestImage', 'cpuCount']])
+    expect(s.templateId).toBe('tpl-new')
+    expect(s.info.cpuCount).toBe(4)
+    const byName = await sb.sandboxes.migrate('sbx-1', { template: 'bigger' })
+    expect(last().json).toEqual({ templateName: 'bigger' })
+    expect(byName.toTemplateId).toBe('tpl-by-name')
+    for (const bad of [{}, { templateId: 'a', template: 'b' }]) await expect(s.migrate(bad)).rejects.toThrow(TypeError)
+    mock.state.migrateRetries = 1000
+    await expect(s.migrate({ templateId: 'tpl-new', timeout: 0 })).rejects.toBeInstanceOf(ServerError)
+  })
+
+  it('create sends region', async () => {
+    await sb.sandboxes.create({ template: 'mine', region: 'westus2' })
+    expect(last().json).toEqual({ templateName: 'mine', region: 'westus2' })
+    await sb.sandboxes.create()
+    expect(last().json).toEqual({ templateName: 'base' })
+  })
+})
+
+describe('commands: callbacks and results', () => {
+  it('exec with callbacks streams and returns the result', async () => {
+    const out: string[] = []
+    const err: string[] = []
+    const s = await sb.sandboxes.get('sbx-1')
+    const r = await s.exec(['sh', '-c', 'x'], { onStdout: (d) => { out.push(d) }, onStderr: (d) => { err.push(d) }, cwd: '/w', timeout: 5 })
+    expect(last().path.endsWith('/sse/exec')).toBe(true)
+    expect(last().json).toEqual({ command: ['sh', '-c', 'x'], cwd: '/w', timeout: 5 })
+    expect(r).toEqual({ stdout: 'hello\nmulti\nline', stderr: 'warn\n', exitCode: 2 })
+    expect([out, err]).toEqual([['hello\n', 'multi\nline'], ['warn\n']])
+    const one = await s.exec('x', { onStderr: (d) => { err.push(d) } }) // one callback is enough
+    expect(one.stdout).toBe('hello\nmulti\nline')
+    await s.exec('x')
+    expect(last().path.endsWith('/exec') && !last().path.endsWith('/sse/exec')).toBe(true)
+  })
+
+  it('async callbacks are awaited in order', async () => {
+    const log: string[] = []
+    const s = await sb.sandboxes.get('sbx-1')
+    const slow = async (d: string) => { await new Promise((r) => setTimeout(r, 5)); log.push(d) }
+    const r = await s.exec('x', { onStdout: slow, onStderr: slow })
+    expect(log).toEqual(['hello\n', 'warn\n', 'multi\nline'])
+    expect(r.exitCode).toBe(2)
+    await expect(s.exec('x', { onStdout: () => { throw new RangeError('stop') } })).rejects.toBeInstanceOf(RangeError)
+  })
+
+  it('exec with callbacks maps stream errors', async () => {
+    const s = await sb.sandboxes.get('sbx-1')
+    const cb = { onStdout: () => undefined }
+    const t = await s.exec(['sleep', '99'], cb).catch((x: unknown) => x)
+    expect(t).toBeInstanceOf(CommandTimeoutError)
+    expect((t as CommandTimeoutError).status).toBe(408)
+    const a = await s.exec(['agent'], cb).catch((x: unknown) => x)
+    expect(a).toBeInstanceOf(SbBoxError)
+    expect(a).not.toBeInstanceOf(CommandTimeoutError)
+    expect((a as SbBoxError).message).toBe('agent gone')
+    expect((a as SbBoxError).detail).toEqual({ error: 'agent gone', stage: 'exec' })
+    await expect(s.exec(['noexit'], cb)).rejects.toBeInstanceOf(ResultUnknownError)
+  })
+
+  it('background result collects output and the exit code', async () => {
+    const s = await sb.sandboxes.get('sbx-1')
+    const bg = await s.commands.start('job')
+    expect([bg.stdout, bg.stderr]).toEqual(['', ''])
+    const seen: string[] = []
+    const r = await bg.result({ onStdout: async (d) => { seen.push(d) } })
+    expect(r).toEqual({ stdout: 'bg\n', stderr: 'warn', exitCode: 7 })
+    expect(seen).toEqual(['bg\n'])
+    expect([bg.stdout, bg.stderr]).toEqual(['bg\n', 'warn'])
+    expect(last().path.endsWith('/commands/bg-1/wait')).toBe(true)
+    const again = await s.commands.start('job')
+    for await (const _e of again.connect()) { /* drain */ }
+    expect(again.stdout).toBe('bg\n') // connect() alone accumulates too
+    await again.result({ fromSeq: 2 })
+    expect(mock.state.connectFromSeq).toBe('2')
   })
 })

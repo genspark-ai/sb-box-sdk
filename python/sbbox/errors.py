@@ -59,6 +59,32 @@ class TransportError(SbBoxError):
     """The request never produced an HTTP response (connection refused, timeout, …)."""
 
 
+class PoolTimeoutError(TransportError):
+    """No free connection became available within ``pool_timeout``; nothing was sent.
+
+    The client is doing more at once than its pool allows: raise ``limits`` / ``long_limits``,
+    or lower the concurrency.
+    """
+
+
+class ResultUnknownError(TransportError):
+    """The connection failed after the request was sent, so the outcome is not known.
+
+    Raised by calls that are never retried because they have side effects (``exec``,
+    ``run_code``): the command may or may not have run. Check the sandbox before repeating it.
+    """
+
+
+class IncompleteWriteError(SbBoxError):
+    """A file write stored a different number of bytes than the caller sent."""
+
+    def __init__(self, path: str, expected: int, written: int) -> None:
+        super().__init__(f"write to {path}: sent {expected} bytes, the sandbox stored {written}")
+        self.path = path
+        self.expected = expected
+        self.written = written
+
+
 class ValidationError(SbBoxError):
     @property
     def errors(self) -> List[Any]:
@@ -258,6 +284,7 @@ __all__ = [
     "ConflictError",
     "DiskLostError",
     "ForbiddenError",
+    "IncompleteWriteError",
     "InsufficientCreditsError",
     "InterpreterStartFailedError",
     "InterpreterUnavailableError",
@@ -265,7 +292,9 @@ __all__ = [
     "MemoryExpiredError",
     "NotFoundError",
     "PlanRequiredError",
+    "PoolTimeoutError",
     "RegionRetiredError",
+    "ResultUnknownError",
     "SbBoxError",
     "ServerError",
     "TemplateBuildError",

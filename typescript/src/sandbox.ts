@@ -1,11 +1,15 @@
-import { NotFoundError, SbBoxError, WaitTimeoutError } from './errors.js'
+import { errorFromResponse, IncompleteWriteError, NotFoundError, ResultUnknownError, SbBoxError, WaitTimeoutError } from './errors.js'
 import { ensureStringMap, type Http } from './http.js'
 import { parseJsonData, parseSse } from './sse.js'
 import type {
   CodeResult, CommandResult, ConnectOptions, ExecEvent, ExecOptions, FileEntry, Grant, GrantOptions, MetricPoint,
-  ProcessInfo, PtyEvent, PtyOptions, RunCodeOptions, SandboxInfo, SandboxState, SandboxVersion,
-  StartCommandOptions, WaitOptions,
+  MigrateOptions, Migration, OutputHandlers, ProcessInfo, PtyEvent, PtyOptions, ReadStreamOptions,
+  RequestTimeoutOption, ResourceUpdate, RunCodeOptions, SandboxInfo, SandboxState, SandboxVersion,
+  StartCommandOptions, WaitOptions, WritableLike, WriteData, WriteManyOptions, WriteOptions,
 } from './types.js'
+
+/** Request budget (seconds) of the calls that start or restart a sandbox, unless `requestTimeout` says otherwise. */
+const BOOT_TIMEOUT = 120
 
 const DEFAULT_SHELL = ['/bin/sh', '-c']
 
@@ -62,6 +66,85 @@ async function* execEvents(res: Response): AsyncGenerator<ExecEvent> {
   }
 }
 
+/** The error an `error` event of a streamed command stands for. */
+function streamFailure(ev: ExecEvent): SbBoxError {
+  const detail = { error: ev.data || 'command failed', stage: ev.stage }
+  if (ev.stage === 'timeout') return errorFromResponse(408, detail, new Headers())
+  return new SbBoxError({ status: 0, message: detail.error, detail })
+}
+
+const encoder = new TextEncoder()
+
+function chunkBytes(chunk: unknown): Uint8Array {
+  if (chunk instanceof Uint8Array) return chunk
+  if (typeof chunk === 'string') return encoder.encode(chunk)
+  throw new TypeError('files.write: every chunk must be a Uint8Array')
+}
+
+/** A request body that pulls from an (async) iterator, one chunk at a time. */
+function streamOf(it: Iterator<unknown> | AsyncIterator<unknown>): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const r = await it.next()
+      if (r.done) controller.close()
+      else controller.enqueue(chunkBytes(r.value))
+    },
+    async cancel(reason) {
+      await it.return?.(reason)
+    },
+  })
+}
+
+/** Split `files.write` input into the request body and the byte count the sandbox should store. */
+function writeSource(data: WriteData, size?: number): { body: Uint8Array | Blob | ReadableStream<Uint8Array>; expected?: number } {
+  if (size !== undefined && (!Number.isInteger(size) || size < 0)) throw new RangeError('files.write: size must be a non-negative integer')
+  const known = (n: number) => {
+    if (size !== undefined && size !== n) throw new RangeError(`files.write: size=${size} does not match the ${n} bytes passed`)
+    return n
+  }
+  if (typeof data === 'string') {
+    const body = encoder.encode(data)
+    return { body, expected: known(body.length) }
+  }
+  if (data instanceof Uint8Array) return { body: data, expected: known(data.length) }
+  if (typeof Blob !== 'undefined' && data instanceof Blob) return { body: data, expected: known(data.size) }
+  if (data && typeof data === 'object') {
+    const d = data as Partial<ReadableStream<Uint8Array> & AsyncIterable<unknown> & Iterable<unknown>>
+    if (typeof d.getReader === 'function') return { body: data as ReadableStream<Uint8Array>, expected: size }
+    if (typeof d[Symbol.asyncIterator] === 'function') return { body: streamOf(d[Symbol.asyncIterator]!()), expected: size }
+    if (typeof d[Symbol.iterator] === 'function') return { body: streamOf(d[Symbol.iterator]!()), expected: size }
+  }
+  throw new TypeError('files.write: data must be a string, Uint8Array, Blob, ReadableStream, Readable or an (async) iterable of Uint8Array')
+}
+
+/** The chunks of a response body; leaving early cancels it (and closes the connection). */
+async function* bodyChunks(body: ReadableStream<Uint8Array> | null): AsyncGenerator<Uint8Array> {
+  if (!body) return
+  const reader = body.getReader()
+  let ended = false
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) { ended = true; return }
+      yield value
+    }
+  } finally {
+    if (!ended) await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
+/** Write one chunk to a Node `Writable`, waiting for `drain` when it asks to. */
+function writeNode(dest: WritableLike, chunk: Uint8Array): Promise<void> | void {
+  if (dest.write(chunk) !== false) return
+  return new Promise<void>((resolve, reject) => {
+    const ok = () => { dest.removeListener('error', bad); resolve() }
+    const bad = (e: unknown) => { dest.removeListener('drain', ok); reject(e) }
+    dest.once('drain', ok)
+    dest.once('error', bad)
+  })
+}
+
 /** A background command started with `sandbox.commands.start()`. */
 export class BackgroundCommand {
   constructor(
@@ -70,6 +153,13 @@ export class BackgroundCommand {
     readonly execId: string,
     readonly pid: number,
   ) {}
+
+  private out = ''
+  private err = ''
+  /** Standard output seen so far by `connect()` / `result()` on this handle. */
+  get stdout(): string { return this.out }
+  /** Standard error seen so far by `connect()` / `result()` on this handle. */
+  get stderr(): string { return this.err }
 
   private p(suffix: string) { return `/sandboxes/${encodeURIComponent(this.sandboxId)}/commands/${encodeURIComponent(this.execId)}${suffix}` }
 
@@ -84,8 +174,22 @@ export class BackgroundCommand {
 
   /** Block until the command exits; returns its exit code. `timeout` is seconds (default 600). */
   async wait(timeout = 600): Promise<number> {
-    const r = await this.http.request<{ exitCode: number }>(this.p('/wait'), { method: 'POST', timeout: timeout + 30 })
+    const r = await this.http.request<{ exitCode: number }>(this.p('/wait'), { method: 'POST', timeout: timeout + 30, long: true })
     return r.exitCode
+  }
+
+  /**
+   * Follow the command to its end and return its output and exit code. Attaches to the output
+   * stream (calling `onStdout` / `onStderr` per chunk; an async callback is awaited), then asks
+   * for the exit status. Output produced before this handle attached is only included while the
+   * server still holds it.
+   */
+  async result(opts: OutputHandlers & ConnectOptions = {}): Promise<CommandResult> {
+    for await (const ev of this.connect({ fromSeq: opts.fromSeq })) {
+      if (ev.kind === 'stdout') await opts.onStdout?.(ev.data ?? '')
+      else if (ev.kind === 'stderr') await opts.onStderr?.(ev.data ?? '')
+    }
+    return { stdout: this.out, stderr: this.err, exitCode: await this.wait() }
   }
 
   async kill(signal = 9): Promise<void> {
@@ -106,14 +210,18 @@ export class BackgroundCommand {
     let res: Response
     try {
       res = await this.http.raw(this.p('/connect'), {
-        headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false,
+        headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true,
         query: opts.fromSeq ? { from_seq: opts.fromSeq } : undefined,
       })
     } catch (e) {
       if (e instanceof NotFoundError) return
       throw e
     }
-    yield* execEvents(res)
+    for await (const ev of execEvents(res)) {
+      if (ev.kind === 'stdout') this.out += ev.data ?? ''
+      else if (ev.kind === 'stderr') this.err += ev.data ?? ''
+      yield ev
+    }
   }
 }
 
@@ -145,18 +253,121 @@ export class Files {
   constructor(private readonly http: Http, private readonly sandboxId: string) {}
   private p(suffix: string) { return `/sandboxes/${encodeURIComponent(this.sandboxId)}/files${suffix}` }
 
-  /** Write bytes (or a UTF-8 string). Returns the byte count written. */
-  async write(path: string, data: Uint8Array | string, opts: { user?: string } = {}): Promise<number> {
-    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
-    const r = await this.http.request<{ written: number }>(this.p('/stream'), {
-      method: 'POST', body: bytes, query: { path, user: opts.user }, timeout: 600,
+  /**
+   * Write `data` to `path` and return the number of bytes stored. `data` is a string (UTF-8
+   * encoded), a `Uint8Array`, a `Blob`, a web `ReadableStream`, a Node `Readable`, or an (async)
+   * iterable of `Uint8Array` chunks; everything but the first two is streamed, never loaded
+   * whole. When the byte count is known (in-memory data, a `Blob`, or `size`) it is sent as
+   * `Content-Length` and checked against what the sandbox stored (`IncompleteWriteError`).
+   */
+  async write(path: string, data: WriteData, opts: WriteOptions = {}): Promise<number> {
+    const { body, expected } = writeSource(data, opts.size)
+    const r = await this.http.request<{ written?: unknown } | undefined>(this.p('/stream'), {
+      method: 'POST', body, contentLength: expected, query: { path, user: opts.user }, timeout: opts.timeout ?? 600, long: true,
     })
-    return r.written
+    const written = typeof r?.written === 'number' ? r.written : undefined
+    if (expected !== undefined && written !== undefined && written !== expected) throw new IncompleteWriteError(path, expected, written)
+    return written ?? 0
+  }
+
+  /**
+   * Write several files, at most `concurrency` (default 4) at a time; returns the byte count of
+   * each, in input order. `files` is `{ path: data }` or an iterable of `[path, data]` pairs.
+   * The first failure rejects the call; writes already in flight still run to their end.
+   */
+  async writeMany(files: Record<string, WriteData> | Iterable<readonly [string, WriteData]>, opts: WriteManyOptions = {}): Promise<number[]> {
+    const pairs: Array<readonly [string, WriteData]> =
+      typeof (files as Iterable<unknown>)[Symbol.iterator] === 'function'
+        ? [...(files as Iterable<readonly [string, WriteData]>)]
+        : Object.entries(files as Record<string, WriteData>)
+    const out = new Array<number>(pairs.length)
+    let next = 0
+    let failed = false
+    const worker = async () => {
+      while (!failed && next < pairs.length) {
+        const i = next++
+        try {
+          out[i] = await this.write(pairs[i][0], pairs[i][1], { user: opts.user })
+        } catch (e) {
+          failed = true
+          throw e
+        }
+      }
+    }
+    const n = Math.min(pairs.length, Math.max(1, Math.floor(opts.concurrency ?? 4)))
+    await Promise.all(Array.from({ length: n }, worker))
+    return out
   }
 
   async read(path: string, opts: { user?: string } = {}): Promise<Uint8Array> {
-    const res = await this.http.raw(this.p('/stream'), { query: { path, user: opts.user }, timeout: 600, retry: true })
+    const res = await this.http.raw(this.p('/stream'), { query: { path, user: opts.user }, timeout: 600, retry: true, long: true })
     return new Uint8Array(await res.arrayBuffer())
+  }
+
+  private async open(path: string, opts: ReadStreamOptions): Promise<ReadableStream<Uint8Array> | null> {
+    const res = await this.http.raw(this.p('/stream'), {
+      query: { path, user: opts.user }, timeout: opts.timeout ?? 600, retry: true, long: true,
+    })
+    return res.body
+  }
+
+  /**
+   * The file's bytes in chunks, as they arrive, without holding the whole file in memory:
+   * `for await (const chunk of sandbox.files.readStream(path))`. The request is made on the
+   * first iteration; leaving the loop early closes the connection.
+   */
+  async *readStream(path: string, opts: ReadStreamOptions = {}): AsyncGenerator<Uint8Array> {
+    yield* bodyChunks(await this.open(path, opts))
+  }
+
+  /**
+   * Stream `path` into `dest` — a local file path (Node), a Node `Writable` or a web
+   * `WritableStream` — and return the byte count. A stream you pass in is left open.
+   */
+  async download(path: string, dest: string | WritableLike | WritableStream<Uint8Array>, opts: ReadStreamOptions = {}): Promise<number> {
+    const body = await this.open(path, opts)
+    let total = 0
+    if (typeof dest === 'string') {
+      let fh: import('node:fs/promises').FileHandle
+      try {
+        fh = await (await import('node:fs/promises')).open(dest, 'w')
+      } catch (e) {
+        await body?.cancel().catch(() => undefined)
+        throw e
+      }
+      try {
+        for await (const chunk of bodyChunks(body)) {
+          for (let off = 0; off < chunk.length;) off += (await fh.write(chunk, off, chunk.length - off)).bytesWritten
+          total += chunk.length
+        }
+      } finally {
+        await fh.close()
+      }
+      return total
+    }
+    if (typeof (dest as WritableStream<Uint8Array>).getWriter === 'function') {
+      let writer: WritableStreamDefaultWriter<Uint8Array>
+      try {
+        writer = (dest as WritableStream<Uint8Array>).getWriter()
+      } catch (e) {
+        await body?.cancel().catch(() => undefined)
+        throw e
+      }
+      try {
+        for await (const chunk of bodyChunks(body)) {
+          await writer.write(chunk)
+          total += chunk.length
+        }
+      } finally {
+        writer.releaseLock()
+      }
+      return total
+    }
+    for await (const chunk of bodyChunks(body)) {
+      await writeNode(dest as WritableLike, chunk)
+      total += chunk.length
+    }
+    return total
   }
 
   async readText(path: string, opts: { user?: string; encoding?: string } = {}): Promise<string> {
@@ -194,7 +405,7 @@ export class PtySession {
 
   /** Stream terminal output (SSE). Ends with a `exit` event. */
   async *connect(): AsyncGenerator<PtyEvent> {
-    const res = await this.http.raw(this.p('/connect'), { headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false })
+    const res = await this.http.raw(this.p('/connect'), { headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true })
     if (!res.body) return
     for await (const m of parseSse(res.body)) {
       const d = parseJsonData<Record<string, unknown>>(m) ?? {}
@@ -254,13 +465,14 @@ export class Pty {
   async connectWs(opts: PtyOptions = {}, handlers: PtyWsHandlers = {}): Promise<PtyWebSocket> {
     const url = new URL(this.http.url(`/sandboxes/${encodeURIComponent(this.sandboxId)}/ws/pty`))
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    const headers = { 'X-Api-Key': this.http.opts.apiKey, 'User-Agent': this.http.opts.userAgent }
+    const apiKey = await this.http.apiKey()
+    const headers = { ...this.http.opts.defaultHeaders, 'X-Api-Key': apiKey, 'User-Agent': this.http.opts.userAgent }
 
     let ws: WsLike
     const G = globalThis as { WebSocket?: new (url: string, protocols?: string[]) => WsLike }
     if (G.WebSocket) {
       // Browser-style constructor cannot set headers: fall back to the query parameter.
-      url.searchParams.set('api_key', this.http.opts.apiKey)
+      url.searchParams.set('api_key', apiKey)
       ws = new G.WebSocket(url.toString())
     } else {
       let mod: { default?: unknown; WebSocket?: unknown }
@@ -368,26 +580,34 @@ export class Sandbox {
     }
   }
 
-  async resume(opts: { timeout?: number } = {}): Promise<this> {
+  /** `timeout` is the sandbox's new lifetime in seconds; `requestTimeout` is how long this call may take (default 120 s). */
+  async resume(opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
     const json: Record<string, unknown> = {}
     if (opts.timeout !== undefined) json.timeout = opts.timeout
-    return this.update(await this.http.request<SandboxInfo>(this.p('/resume'), { method: 'POST', json, retry: true, timeout: 120 }))
+    return this.update(await this.http.request<SandboxInfo>(this.p('/resume'), {
+      method: 'POST', json, retry: true, timeout: opts.requestTimeout ?? BOOT_TIMEOUT,
+    }))
   }
 
-  async rollback(opts: { version?: number; timeout?: number } = {}): Promise<this> {
+  async rollback(opts: { version?: number; timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
     const json: Record<string, unknown> = { version: opts.version ?? 0 }
     if (opts.timeout !== undefined) json.timeout = opts.timeout
-    return this.update(await this.http.request<SandboxInfo>(this.p('/rollback'), { method: 'POST', json, timeout: 120 }))
+    return this.update(await this.http.request<SandboxInfo>(this.p('/rollback'), {
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT,
+    }))
   }
 
-  /** Clone into a new sandbox owned by the caller. Retries on 503 + Retry-After until `timeout` (s). */
-  async clone(opts: { version?: number; metadata?: Record<string, string>; timeout?: number } = {}): Promise<Sandbox> {
+  /**
+   * Clone into a new sandbox owned by the caller. Retries on 503 + Retry-After until `timeout` (s);
+   * `requestTimeout` bounds each request (default 120 s).
+   */
+  async clone(opts: { version?: number; metadata?: Record<string, string>; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> {
     const json: Record<string, unknown> = { version: opts.version ?? 0 }
     const md = ensureStringMap('metadata', opts.metadata)
     if (md) json.metadata = md
     const total = opts.timeout ?? 120
     const info = await this.http.request<SandboxInfo>(this.p('/clone'), {
-      method: 'POST', json, timeout: 120, retryOn503Until: Date.now() + total * 1000,
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
     })
     return new Sandbox(this.http, info)
   }
@@ -397,11 +617,54 @@ export class Sandbox {
     await this.http.request(this.p('/timeout'), { method: 'POST', json: { timeout: seconds }, retry: true })
   }
 
-  async reset(opts: { timeout?: number } = {}): Promise<this> {
+  async reset(opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
     const total = opts.timeout ?? 120
     return this.update(await this.http.request<SandboxInfo>(this.p('/reset'), {
-      method: 'POST', timeout: 120, retryOn503Until: Date.now() + total * 1000,
+      method: 'POST', timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
     }))
+  }
+
+  /**
+   * Grow the disk to `diskSizeGB` GB (grow only; online on a running sandbox). `apply: 'later'`
+   * only records the size; it takes effect on the next resume or reset. The returned
+   * `ResourceUpdate` says how far it got (`applied` / `pending`).
+   */
+  async growDisk(diskSizeGB: number, opts: { apply?: 'now' | 'later' } = {}): Promise<ResourceUpdate> {
+    if (opts.apply !== undefined && opts.apply !== 'now' && opts.apply !== 'later') throw new TypeError("apply must be 'now' or 'later'")
+    const json: Record<string, unknown> = { diskSizeGB }
+    if (opts.apply) json.apply = opts.apply
+    const raw = (await this.http.request<Record<string, unknown>>(this.p('/resources'), { method: 'PATCH', json, timeout: 120 })) ?? {}
+    const pending = (raw.pending as Record<string, unknown> | undefined) ?? {}
+    const sandbox = raw.sandbox as SandboxInfo | undefined
+    if (sandbox) this.update(sandbox)
+    return {
+      applied: (raw.applied as Record<string, unknown> | undefined) ?? {}, pending,
+      done: Object.keys(pending).length === 0, sandbox, raw,
+    }
+  }
+
+  /**
+   * Move the sandbox onto another template, keeping its disk. A cold boot, like `reset`:
+   * processes are killed and memory is discarded. Pass the target's `templateId` or its name as
+   * `template`. `Migration.changed` lists what differed; an empty list means the target differed
+   * in nothing and nothing was restarted. Retries on 503 + Retry-After until `timeout` (s).
+   */
+  async migrate(opts: MigrateOptions): Promise<Migration> {
+    if (!opts || Boolean(opts.templateId) === Boolean(opts.template)) throw new TypeError('migrate: pass templateId or template (a name), exactly one')
+    const json = opts.templateId ? { templateId: opts.templateId } : { templateName: opts.template }
+    const total = opts.timeout ?? 120
+    const raw = (await this.http.request<Record<string, unknown>>(this.p('/migrate'), {
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
+    })) ?? {}
+    const m = (raw.migration as Record<string, unknown> | undefined) ?? {}
+    const sandbox = raw.sandbox as SandboxInfo | undefined
+    if (sandbox) this.update(sandbox)
+    return {
+      fromTemplateId: typeof m.fromTemplateId === 'string' ? m.fromTemplateId : undefined,
+      toTemplateId: typeof m.toTemplateId === 'string' ? m.toTemplateId : undefined,
+      changed: Array.isArray(m.changed) ? m.changed.map(String) : [],
+      sandbox, raw,
+    }
   }
 
   async metrics(opts: { start?: number; end?: number } = {}): Promise<MetricPoint[]> {
@@ -423,24 +686,51 @@ export class Sandbox {
     await this.http.request(this.p(`/grants/${encodeURIComponent(userId)}`), { method: 'DELETE' })
   }
 
-  /** Run a command and wait for it. A non-zero exit is returned, not thrown. */
-  async exec(command: string | string[], opts: ExecOptions = {}): Promise<CommandResult> {
+  /**
+   * Run a command and wait for it. A non-zero exit is returned, not thrown. With `onStdout` /
+   * `onStderr` the output is streamed: each callback gets the chunks as they arrive (an async
+   * callback is awaited), and the returned result still carries the whole output. `exec` is never
+   * retried; a connection lost after the request was sent throws `ResultUnknownError`.
+   */
+  async exec(command: string | string[], opts: ExecOptions & OutputHandlers = {}): Promise<CommandResult> {
+    if (opts.onStdout || opts.onStderr) {
+      let stdout = ''
+      let stderr = ''
+      for await (const ev of this.execStream(command, opts)) {
+        if (ev.kind === 'stdout') {
+          stdout += ev.data ?? ''
+          await opts.onStdout?.(ev.data ?? '')
+        } else if (ev.kind === 'stderr') {
+          stderr += ev.data ?? ''
+          await opts.onStderr?.(ev.data ?? '')
+        } else if (ev.kind === 'exit') {
+          return { stdout, stderr, exitCode: ev.exitCode ?? 0 }
+        } else if (ev.kind === 'error') {
+          throw streamFailure(ev)
+        }
+      }
+      throw new ResultUnknownError("the command's output stream ended without an exit status")
+    }
     const body = execBody(command, opts, true, 600)
     return this.http.request<CommandResult>(this.p('/exec'), {
-      method: 'POST', json: body, timeout: (body.timeout as number) + 30,
+      method: 'POST', json: body, timeout: (body.timeout as number) + 30, long: true, sent: true,
     })
   }
 
-  /** Run a command and stream its output as it is produced. */
+  /**
+   * Run a command and stream its output as it is produced. Never retried; a connection lost
+   * after the request was sent throws `ResultUnknownError`.
+   */
   async *execStream(command: string | string[], opts: ExecOptions = {}): AsyncGenerator<ExecEvent> {
     const body = execBody(command, opts, true, 600)
     const res = await this.http.raw(this.p('/sse/exec'), {
       method: 'POST', json: body, headers: { Accept: 'text/event-stream' }, timeout: (body.timeout as number) + 30,
+      long: true, sent: true,
     })
     yield* execEvents(res)
   }
 
-  /** Execute code in the sandbox's stateful interpreter. */
+  /** Execute code in the sandbox's stateful interpreter. Never retried (`ResultUnknownError`, as `exec`). */
   async runCode(code: string, opts: RunCodeOptions = {}): Promise<CodeResult> {
     const timeout = opts.timeout ?? 60
     if (timeout > 540) throw new RangeError('runCode timeout must be <= 540 seconds')
@@ -449,6 +739,6 @@ export class Sandbox {
     const env = ensureStringMap('envVars', opts.envVars)
     if (env) json.envVars = env
     if (opts.images) json.images = opts.images
-    return this.http.request<CodeResult>(this.p('/run-code'), { method: 'POST', json, timeout: timeout + 30 })
+    return this.http.request<CodeResult>(this.p('/run-code'), { method: 'POST', json, timeout: timeout + 30, long: true, sent: true })
   }
 }

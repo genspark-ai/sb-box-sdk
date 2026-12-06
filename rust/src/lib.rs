@@ -19,6 +19,9 @@
 //! # Ok(()) }
 //! ```
 //!
+//! No stored key in CI: [`Client::from_oidc`] exchanges the job's OIDC token for a short-lived
+//! key (see [`oidc`]).
+//!
 //! Features: `blocking` (sync [`blocking::Client`]), `ws` (WebSocket PTY).
 
 #![forbid(unsafe_code)]
@@ -27,6 +30,7 @@
 
 mod client;
 pub mod error;
+pub mod oidc;
 mod sandbox;
 mod sandboxes;
 pub mod sse;
@@ -39,10 +43,11 @@ pub mod blocking;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use client::{Client, ClientBuilder};
+pub use client::{Client, ClientBuilder, PoolLimits};
 pub use error::{redact, ApiErrorBody, Error, LimitInfo, Result};
+pub use oidc::{exchange_oidc_token, github_actions_token, ExchangedKey, OidcToken};
 pub use sandbox::{
-    BackgroundCommand, Command, Commands, EventStream, Files, Pty, PtySession, Sandbox,
+    BackgroundCommand, ByteStream, Command, Commands, EventStream, Files, Pty, PtySession, Sandbox,
     SeqEventStream,
 };
 pub use sandboxes::Sandboxes;

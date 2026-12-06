@@ -69,6 +69,7 @@ class MockAPI:
         self.freeze_polls = 0
         self.build_polls = 0
         self.clone_calls = 0
+        self.migrate_calls = 0
         self.fail_first = 0  # transient 503s before success on GET
         self.connect_from_seq: Optional[str] = None
 
@@ -84,6 +85,10 @@ class MockAPI:
         return [r for r in self.requests if r.method == method and r.url.path.endswith(path)]
 
     def handler(self, req: httpx.Request) -> httpx.Response:
+        try:
+            req.content
+        except httpx.RequestNotRead:
+            req.read()  # a streamed (sync) upload; the async fixture reads it before calling in
         self.requests.append(req)
         if req.headers.get("x-api-key") != "gsk-test-key":
             return _json(401, {"detail": "invalid api key"})
@@ -165,6 +170,41 @@ class MockAPI:
             return _json(200, {"status": "ok"})
         if p == "/sandboxes/sbx-abc123/reset":
             return _json(200, SBX)
+        if p == "/sandboxes/sbx-abc123/resources" and m == "PATCH":
+            b = json.loads(req.content)
+            if b.get("apply") == "later":
+                return _json(
+                    200,
+                    {
+                        "sandbox": dict(SBX, pendingResources={"diskSizeGB": b["diskSizeGB"]}),
+                        "applied": {"diskSizeGB": "recorded"},
+                        "pending": {"diskSizeGB": "guest-resize"},
+                    },
+                )
+            return _json(
+                200,
+                {
+                    "sandbox": dict(SBX, diskSizeGB=b["diskSizeGB"]),
+                    "applied": {"diskSizeGB": "host+guest"},
+                    "pending": {},
+                },
+            )
+        if p == "/sandboxes/sbx-abc123/migrate":
+            b = json.loads(req.content)
+            self.migrate_calls += 1
+            if self.migrate_calls < 2:
+                return _json(503, {"detail": "node busy"}, {"Retry-After": "0"})
+            return _json(
+                200,
+                {
+                    "sandbox": dict(SBX, templateId=b.get("templateId") or "tpl-by-name", cpuCount=4),
+                    "migration": {
+                        "fromTemplateId": "tpl-base",
+                        "toTemplateId": b.get("templateId") or "tpl-by-name",
+                        "changed": ["guestImage", "cpuCount"],
+                    },
+                },
+            )
         if p == "/sandboxes/sbx-abc123/metrics":
             return _json(
                 200,
@@ -320,6 +360,7 @@ def client(api: MockAPI) -> sbbox.Client:
 @pytest.fixture
 def aclient(api: MockAPI) -> sbbox.AsyncClient:
     async def h(req: httpx.Request) -> httpx.Response:
+        await req.aread()
         return api.handler(req)
 
     c = sbbox.AsyncClient(

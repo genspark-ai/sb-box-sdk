@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.0 — unreleased
+
+For services that drive many sandboxes from one process, plus guide parity
+([#1](https://github.com/genspark-ai/sb-box-sdk/issues/1)). No breaking changes.
+
+### Transport
+- Two budgets for requests in flight: short calls and long-running calls (`exec`, `execStream`,
+  `runCode`, file transfer, background-command `wait` / `connect`, `pty` `connect`) no longer
+  compete. Sized with `new SbBox({ limits: { maxConnections }, longLimits: { maxConnections } })`
+  (100 / 200; there was no bound before — `Infinity` removes it); `longFetch` next to `fetch`.
+- A `fetch` / `longFetch` you supply is unbounded unless `limits` / `longLimits` are set.
+- `poolTimeout` (15 s): waiting for a free slot has its own budget and throws `PoolTimeoutError`
+  (an `SbBoxConnectionError`) before anything is sent. Not retried.
+- `defaultHeaders` and `onRequest` (a hook that can change the headers of every request).
+- `requestTimeout` on `create`, `resume`, `rollback`, `clone`, `reset` (was a fixed 120 s) and on `migrate`.
+- `ResultUnknownError` (an `SbBoxConnectionError`) when the connection breaks after an `exec` /
+  `execStream` / `runCode` request was sent.
+- A connection that breaks while a response or a stream is being read now always surfaces as
+  `SbBoxConnectionError`; some paths used to let the runtime's own error through.
+- Leaving a `for await` over `execStream()`, `connect()` or `parseSse()` early now closes the
+  connection.
+
+### Files
+- `files.write` also takes a `Blob`, a web `ReadableStream`, a Node `Readable` or an (async)
+  iterable of `Uint8Array` chunks, streamed; `{ size }`; the stored byte count is checked
+  (`IncompleteWriteError`).
+- `files.readStream(path)`, `files.download(path, dest)`, `files.writeMany(files, { concurrency })`.
+
+### Endpoints
+- `sandbox.growDisk(diskSizeGB, { apply })` (`PATCH /sandboxes/{id}/resources`) → `ResourceUpdate`.
+- `sandbox.migrate({ templateId } | { template })` (`POST /sandboxes/{id}/migrate`) → `Migration`.
+- `sandboxes.create({ region })`.
+
+### Commands
+- `sandbox.exec(cmd, { onStdout, onStderr })`: streamed to callbacks (sync or async), same
+  `CommandResult`.
+- `BackgroundCommand.result()` → `CommandResult`; `.stdout` / `.stderr` hold what `connect()` saw.
+
+### Keyless access (OIDC)
+- `SbBox.fromOidc(token, options?)`: no stored key — the workload's OIDC token (or a function,
+  sync or async, returning a fresh one) is exchanged for a short-lived key on first use, renewed
+  before it expires, and exchanged once more when a key is answered 401. Concurrent requests
+  share one exchange. Takes every client option except `apiKey`.
+- `githubActionsToken(audience)`; `OidcError`; `exchangeOidcToken(token, { baseUrl, fetch, timeout })`
+  → `ExchangedKey` for a single exchange (the key is hidden from `JSON.stringify` / `util.inspect`).
+
 ## 0.1.2 — 2026-11-06
 
 ### Added

@@ -7,15 +7,18 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::sandbox::Sandbox;
-use crate::transport::{Retry, Transport};
+use crate::transport::{Call, Retry, Transport, BOOT_TIMEOUT};
 use crate::types::{
-    CreateSandboxRequest, Grant, GrantRequest, MetricPoint, SandboxInfo, SandboxSummary,
+    CreateSandboxRequest, DiskApply, Grant, GrantRequest, MetricPoint, MigrateTarget, Migration,
+    ResourceUpdate, SandboxInfo, SandboxSummary,
 };
 
 /// `client.sandboxes()`.
 #[derive(Debug, Clone)]
 pub struct Sandboxes {
     pub(crate) t: Arc<Transport>,
+    /// Request timeout of the boot calls, when overridden.
+    pub(crate) boot: Option<Duration>,
 }
 
 #[derive(serde::Deserialize)]
@@ -24,11 +27,39 @@ struct SandboxList {
     sandboxes: Vec<SandboxSummary>,
 }
 
-const LONG: Duration = Duration::from_secs(120);
+const LONG: Duration = BOOT_TIMEOUT;
 
 impl Sandboxes {
+    pub(crate) fn new(t: Arc<Transport>) -> Self {
+        Self { t, boot: None }
+    }
+
     fn handle(&self, info: SandboxInfo) -> Sandbox {
-        Sandbox::new(self.t.clone(), info)
+        Sandbox::new(self.t.clone(), info, self.boot)
+    }
+
+    /// The request timeout of a boot call.
+    fn boot_timeout(&self) -> Duration {
+        self.boot.unwrap_or(LONG)
+    }
+
+    /// The same service with `timeout` as the request timeout of the calls that boot a
+    /// sandbox — `create`, `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate` — instead
+    /// of the default 120 s. Handles it returns keep the override.
+    ///
+    /// ```no_run
+    /// # async fn demo(client: sbbox::Client) -> sbbox::Result<()> {
+    /// use std::time::Duration;
+    /// let sb = client
+    ///     .sandboxes()
+    ///     .with_request_timeout(Duration::from_secs(300))
+    ///     .create(&sbbox::CreateSandboxRequest::base())
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.boot = Some(timeout);
+        self
     }
 
     /// `POST /sandboxes`. Use [`CreateSandboxRequest::base`] for the public base template.
@@ -38,7 +69,10 @@ impl Sandboxes {
                 "create needs template_name or template_id (CreateSandboxRequest::base())".into(),
             ));
         }
-        let info: SandboxInfo = self.t.post("sandboxes", req, Retry::Never, LONG).await?;
+        let info: SandboxInfo = self
+            .t
+            .post("sandboxes", req, Retry::Never, self.boot_timeout())
+            .await?;
         Ok(self.handle(info))
     }
 
@@ -80,18 +114,15 @@ impl Sandboxes {
     pub async fn freeze(&self, id: &str, wait: bool) -> Result<SandboxInfo> {
         let prepared = self
             .t
-            .execute(Retry::Idempotent, LONG, || {
-                self.t
-                    .builder(
-                        reqwest::Method::POST,
-                        &format!("sandboxes/{id}/freeze"),
-                        LONG,
-                    )
-                    .header(reqwest::header::CONTENT_LENGTH, "0")
-            })
+            .execute(
+                Call::short(Retry::Idempotent, LONG),
+                reqwest::Method::POST,
+                &format!("sandboxes/{id}/freeze"),
+                |rb| rb.header(reqwest::header::CONTENT_LENGTH, "0"),
+            )
             .await?;
         let accepted = prepared.status.as_u16() == 202;
-        let body: Value = crate::transport::decode(prepared.response).await?;
+        let body: Value = prepared.json().await?;
         let state = body.get("state").and_then(Value::as_str).unwrap_or("");
         if !accepted && body.get("id").is_some() {
             return serde_json::from_value(body).map_err(Error::transport);
@@ -136,7 +167,7 @@ impl Sandboxes {
                 &format!("sandboxes/{id}/resume"),
                 &body,
                 Retry::Idempotent,
-                LONG,
+                self.boot_timeout(),
             )
             .await
     }
@@ -157,7 +188,7 @@ impl Sandboxes {
                 &format!("sandboxes/{id}/rollback"),
                 &body,
                 Retry::Never,
-                LONG,
+                self.boot_timeout(),
             )
             .await
     }
@@ -175,11 +206,11 @@ impl Sandboxes {
         }
         let info: SandboxInfo = self
             .t
-            .post(
+            .json_with(
+                reqwest::Method::POST,
                 &format!("sandboxes/{id}/clone"),
-                &body,
-                Retry::HonourRetryAfter,
-                LONG,
+                Some(&body),
+                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
             )
             .await?;
         Ok(self.handle(info))
@@ -202,13 +233,62 @@ impl Sandboxes {
     /// `POST /sandboxes/{id}/reset` — boots fresh from disk.
     pub async fn reset(&self, id: &str) -> Result<SandboxInfo> {
         self.t
-            .post(
+            .json_with(
+                reqwest::Method::POST,
                 &format!("sandboxes/{id}/reset"),
-                &json!({}),
-                Retry::HonourRetryAfter,
-                LONG,
+                Some(&json!({})),
+                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
             )
             .await
+    }
+
+    /// `PATCH /sandboxes/{id}/resources` — grow the disk to `disk_size_gb` GB (grow only;
+    /// online on a running sandbox). [`DiskApply::Later`] only records the size; it takes
+    /// effect on the next resume or reset. The answer says how far it got
+    /// ([`ResourceUpdate::applied`] / [`ResourceUpdate::pending`]). Never retried.
+    pub async fn grow_disk(
+        &self,
+        id: &str,
+        disk_size_gb: u32,
+        apply: Option<DiskApply>,
+    ) -> Result<ResourceUpdate> {
+        let mut body = json!({ "diskSizeGB": disk_size_gb });
+        if let Some(a) = apply {
+            body["apply"] = json!(a);
+        }
+        let raw: Value = self
+            .t
+            .json(
+                reqwest::Method::PATCH,
+                &format!("sandboxes/{id}/resources"),
+                Some(&body),
+                Retry::Never,
+                LONG,
+            )
+            .await?;
+        Ok(ResourceUpdate::from_value(raw))
+    }
+
+    /// `POST /sandboxes/{id}/migrate` — move the sandbox onto another template, keeping its
+    /// disk. A cold boot, like `reset`: processes are killed and memory is discarded.
+    /// [`Migration::changed`] lists what differed; an empty list means the target differed in
+    /// nothing and nothing was restarted. Honours `Retry-After` on 503 (up to 120 s).
+    pub async fn migrate(&self, id: &str, target: &MigrateTarget) -> Result<Migration> {
+        let body = match target {
+            MigrateTarget::TemplateId(t) if !t.is_empty() => json!({ "templateId": t }),
+            MigrateTarget::TemplateName(t) if !t.is_empty() => json!({ "templateName": t }),
+            _ => return Err(Error::Config("migrate needs a template id or name".into())),
+        };
+        let raw: Value = self
+            .t
+            .json_with(
+                reqwest::Method::POST,
+                &format!("sandboxes/{id}/migrate"),
+                Some(&body),
+                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
+            )
+            .await?;
+        Ok(Migration::from_value(raw))
     }
 
     /// `GET /sandboxes/{id}/metrics?start=&end=` (unix seconds).

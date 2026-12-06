@@ -70,6 +70,11 @@ type ExecStream struct {
 	sse  *sseReader
 	err  error
 	done bool
+	// sent: the stream belongs to a command the SDK started (sse/exec); a
+	// broken stream then means the command's outcome is unknown.
+	sent bool
+	// observe sees every event before the caller does.
+	observe func(ExecEvent)
 }
 
 // Next returns the next event; false when the stream ended (check Err).
@@ -82,6 +87,9 @@ func (s *ExecStream) Next() (ExecEvent, bool) {
 		if err != nil {
 			if err != io.EOF {
 				s.err = err
+				if s.sent {
+					s.err = transportError(err, true)
+				}
 			}
 			s.done = true
 			_ = s.sse.close()
@@ -121,11 +129,16 @@ func (s *ExecStream) Next() (ExecEvent, bool) {
 		default:
 			continue
 		}
+		if s.observe != nil {
+			s.observe(ev)
+		}
 		return ev, true
 	}
 }
 
-// Err returns the transport error that ended the stream, if any.
+// Err returns the transport error that ended the stream, if any. For
+// Sandbox.ExecStream it is a *ResultUnknownError: the stream broke before the
+// command reported its exit.
 func (s *ExecStream) Err() error { return s.err }
 
 // Close abandons the stream.

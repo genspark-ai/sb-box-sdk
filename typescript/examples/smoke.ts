@@ -1,14 +1,17 @@
 // End-to-end smoke against a real environment:
 //   SBBOX_API_KEY=… [SBBOX_BASE_URL=…] npx tsx examples/smoke.ts
+// In a GitHub Actions job with `permissions: id-token: write`, SBBOX_OIDC_AUDIENCE=gsk/tr-… runs it
+// keyless instead (the audience of a trust rule of the account).
 // Creates one sandbox from the public base, exercises the main surface, kills it.
-import { SbBox, SbBoxError } from '@genspark/sb-box'
+import { SbBox, SbBoxError, githubActionsToken } from '@genspark/sb-box'
 
 const redact = (s: string) => s.replace(/gsk-[A-Za-z0-9._-]+/g, 'gsk-REDACTED')
 const log = (...a: unknown[]) => console.log(redact(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')))
 const t0 = Date.now()
 const step = (name: string) => log(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${name}`)
 
-const sbbox = new SbBox()
+const audience = process.env.SBBOX_OIDC_AUDIENCE
+const sbbox = audience ? SbBox.fromOidc(() => githubActionsToken(audience)) : new SbBox()
 step(`base ${sbbox.baseUrl}`)
 log('regions', await sbbox.regions())
 const lim = await sbbox.limits()

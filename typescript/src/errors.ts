@@ -92,6 +92,29 @@ export class SbBoxConnectionError extends SbBoxError {
     if (cause !== undefined) (this as { cause?: unknown }).cause = cause
   }
 }
+/**
+ * No free connection slot within `poolTimeout`; nothing was sent. The client is doing more at
+ * once than its limits allow: raise `limits` / `longLimits`, or lower the concurrency.
+ */
+export class PoolTimeoutError extends SbBoxConnectionError {}
+/**
+ * The connection failed after the request was sent, so the outcome is not known. Raised by calls
+ * that are never retried because they have side effects (`exec`, `execStream`, `runCode`): the
+ * command may or may not have run. Check the sandbox before repeating it.
+ */
+export class ResultUnknownError extends SbBoxConnectionError {}
+/** A file write stored a different number of bytes than the caller sent. */
+export class IncompleteWriteError extends SbBoxError {
+  readonly path: string
+  readonly expected: number
+  readonly written: number
+  constructor(path: string, expected: number, written: number) {
+    super({ status: 0, message: `write to ${path}: sent ${expected} bytes, the sandbox stored ${written}` })
+    this.path = path
+    this.expected = expected
+    this.written = written
+  }
+}
 /** `templates.waitReady` saw the build end in `error`. */
 export class TemplateBuildError extends SbBoxError {
   readonly templateId: string

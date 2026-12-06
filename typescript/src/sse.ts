@@ -6,7 +6,8 @@ export interface SseMessage {
 
 /**
  * Parse a `text/event-stream` body into messages. `event:` defaults to `message`,
- * multi-line `data:` is joined with `\n`, a blank line ends the event.
+ * multi-line `data:` is joined with `\n`, a blank line ends the event. Leaving the loop early
+ * (`break`, `return`, a thrown error) cancels the body, which closes the connection.
  */
 export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage> {
   const reader = body.getReader()
@@ -15,6 +16,7 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
   let event = ''
   let data: string[] = []
   let id: string | undefined
+  let ended = false
 
   const flush = (): SseMessage | undefined => {
     if (!event && data.length === 0) return undefined
@@ -28,7 +30,7 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
   try {
     while (true) {
       const { value, done } = await reader.read()
-      if (done) break
+      if (done) { ended = true; break }
       buf += decoder.decode(value, { stream: true })
       let nl: number
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -61,6 +63,7 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
     const m = flush()
     if (m) yield m
   } finally {
+    if (!ended) await reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
 }
