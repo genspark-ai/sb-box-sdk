@@ -30,7 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: ["18", "22"]
+        # The package supports Node 18+. The test runner (vitest 5) needs Node 22.12+, so the unit
+        # tests run on 22 and 24; every version builds the package and runs it (test:dist).
+        node: ["18", "20", "22", "24"]
     defaults: { run: { working-directory: typescript } }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -38,8 +40,10 @@ jobs:
         with: { node-version: "${{ matrix.node }}", cache: npm, cache-dependency-path: typescript/package-lock.json }
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - if: matrix.node == '22' || matrix.node == '24'
+        run: npm test
       - run: npm run build
+      - run: npm run test:dist
       - run: npm pack --dry-run
 
   go:
