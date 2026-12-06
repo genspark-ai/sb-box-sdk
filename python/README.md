@@ -1,5 +1,7 @@
 # SB-Box Python SDK
 
+Python SDK for [Genspark SB-Box](https://www.genspark.ai/sb-box/intro) ([documentation](https://www.genspark.ai/sb-box/docs)).
+
 Cloud sandboxes for AI agents — create an isolated Linux machine in about a second, run commands and
 code in it, read and write files, freeze it when idle and resume it later with memory intact.
 

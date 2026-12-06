@@ -1,6 +1,7 @@
 # @genspark/sb-box
 
-TypeScript / JavaScript SDK for [Genspark SB-Box](https://www.genspark.ai/sb-box/docs) — fast
+TypeScript / JavaScript SDK for [Genspark SB-Box](https://www.genspark.ai/sb-box/intro)
+([documentation](https://www.genspark.ai/sb-box/docs)) — fast
 sandboxes you can create, run commands in, freeze and resume, from Node 18+ (or any runtime with
 `fetch`).
 

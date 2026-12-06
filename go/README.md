@@ -1,7 +1,10 @@
 # SB-Box Go SDK
 
-Go client for [SB-Box](https://www.genspark.ai/sb-box/docs) sandboxes — create isolated
+Go client for [Genspark SB-Box](https://www.genspark.ai/sb-box/intro) sandboxes — create isolated
 machines, run commands, move files, freeze and resume them, all from Go.
+
+[Product page](https://www.genspark.ai/sb-box/intro) · [Documentation](https://www.genspark.ai/sb-box/docs) ·
+[API reference on pkg.go.dev](https://pkg.go.dev/github.com/genspark-ai/sb-box-sdk/go)
 
 - Go 1.21+, standard library only (no third-party dependencies).
 - Context-aware, typed errors, automatic retries for idempotent calls.
