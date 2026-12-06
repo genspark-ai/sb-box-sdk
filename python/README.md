@@ -81,6 +81,29 @@ async with sbbox.AsyncClient() as client:
     await sb.kill()
 ```
 
+## Keyless access from CI (OIDC)
+
+No key in your pipeline: make a trust rule for the job's identity in the API keys settings
+(where keyless access is enabled for your account), then let the job exchange its own OIDC
+token for a short-lived key.
+
+```python
+import sbbox
+
+AUDIENCE = "gsk/tr-…"  # shown on the trust rule
+
+# GitHub Actions job with `permissions: id-token: write`
+client = sbbox.Client.from_oidc(lambda: sbbox.github_actions_token(AUDIENCE))
+with client.sandboxes.create() as sb:
+    print(sb.exec("echo hello").stdout)
+```
+
+Pass a callable so the client can get a fresh token whenever it renews the key; a plain token
+string works for one short job. Any OIDC token works the same way (GitLab `id_tokens`, a
+Kubernetes projected service-account token read from its file). The rule's subjects must equal
+the token's `sub` exactly. A refused token raises `AuthenticationError`; a key that expired and
+cannot be renewed raises `OidcError`.
+
 ## Errors
 
 Every error derives from `sbbox.SbBoxError` and carries `status`, `code`, `message`, `detail`

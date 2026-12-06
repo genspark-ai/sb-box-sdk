@@ -8,9 +8,13 @@ from typing import Optional
 import httpx
 
 from ._client import DEFAULT_POOL_TIMEOUT, _AsyncHTTP, _Core, _SyncHTTP
+from .oidc import OidcAuth, TokenSource
 from .sandboxes import AsyncSandboxes, Sandboxes
 from .templates import AsyncTemplates, Templates
 from .types import Limits, Regions, Usage
+
+# What stands in for the API key until the OIDC exchange has put the real one on a request.
+_KEYLESS = "keyless"
 
 
 def _check_pools(transport: object, long_transport: object, limits: object, long_limits: object) -> None:
@@ -74,6 +78,50 @@ class Client:
         )
         self.sandboxes = Sandboxes(self._http)
         self.templates = Templates(self._http)
+
+    @classmethod
+    def from_oidc(
+        cls,
+        token: TokenSource,
+        *,
+        base_url: Optional[str] = None,
+        timeout: float = 60,
+        retries: int = 3,
+        user_agent_suffix: Optional[str] = None,
+        transport: Optional[httpx.BaseTransport] = None,
+        long_transport: Optional[httpx.BaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+    ) -> Client:
+        """A client that needs no stored key: it trades an OIDC token for a short-lived one.
+
+        ``token`` is the OIDC token of the workload (a CI job, a Kubernetes
+        service account) or, better, a callable that returns a fresh one — for
+        example ``lambda: sbbox.github_actions_token(audience)``. The token's
+        audience must be the audience of a trust rule of the account. The key
+        is obtained on first use and renewed shortly before it expires.
+        """
+        auth = OidcAuth(
+            token,
+            base_url=base_url,
+            transport=transport,
+        )
+        return cls(
+            _KEYLESS,
+            base_url=base_url,
+            timeout=timeout,
+            retries=retries,
+            user_agent_suffix=user_agent_suffix,
+            transport=transport,
+            long_transport=long_transport,
+            default_headers=default_headers,
+            auth=auth,
+            limits=limits,
+            long_limits=long_limits,
+            pool_timeout=pool_timeout,
+        )
 
     @property
     def base_url(self) -> str:
@@ -142,6 +190,50 @@ class AsyncClient:
         )
         self.sandboxes = AsyncSandboxes(self._http)
         self.templates = AsyncTemplates(self._http)
+
+    @classmethod
+    def from_oidc(
+        cls,
+        token: TokenSource,
+        *,
+        base_url: Optional[str] = None,
+        timeout: float = 60,
+        retries: int = 3,
+        user_agent_suffix: Optional[str] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        long_transport: Optional[httpx.AsyncBaseTransport] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        limits: Optional[httpx.Limits] = None,
+        long_limits: Optional[httpx.Limits] = None,
+        pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+    ) -> AsyncClient:
+        """A client that needs no stored key: it trades an OIDC token for a short-lived one.
+
+        ``token`` is the OIDC token of the workload (a CI job, a Kubernetes
+        service account) or, better, a callable that returns a fresh one — for
+        example ``lambda: sbbox.github_actions_token(audience)``. The token's
+        audience must be the audience of a trust rule of the account. The key
+        is obtained on first use and renewed shortly before it expires.
+        """
+        auth = OidcAuth(
+            token,
+            base_url=base_url,
+            async_transport=transport,
+        )
+        return cls(
+            _KEYLESS,
+            base_url=base_url,
+            timeout=timeout,
+            retries=retries,
+            user_agent_suffix=user_agent_suffix,
+            transport=transport,
+            long_transport=long_transport,
+            default_headers=default_headers,
+            auth=auth,
+            limits=limits,
+            long_limits=long_limits,
+            pool_timeout=pool_timeout,
+        )
 
     @property
     def base_url(self) -> str:

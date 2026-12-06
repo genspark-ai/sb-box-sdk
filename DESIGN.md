@@ -74,6 +74,8 @@ Per-language spelling of the 0.2 client options and additions (same behaviour ev
 | streamed write | `files.write(path, file \| iterator, size=)` | `files.write(path, stream, {size})` | `Files.WriteStream` | `write_stream`, `upload` |
 | streamed read | `files.read_stream`, `files.download` | `files.readStream`, `files.download` | `Files.ReadStream`, `Files.Download` | `read_stream`, `download` |
 | disk / template | `grow_disk`, `migrate` | `growDisk`, `migrate` | `GrowDisk`, `Migrate` | `grow_disk`, `migrate` |
+| keyless client | `Client.from_oidc(token)` | `SbBox.fromOidc(token)` | `NewFromOIDC(token)` | `Client::from_oidc(token)` |
+| GitHub job token | `github_actions_token(audience)` | `githubActionsToken(audience)` | `GitHubActionsToken(ctx, audience)` | `github_actions_token(audience)` |
 | new errors | `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError` | same names | `*PoolTimeoutError`, `*ResultUnknownError`, `*IncompleteWriteError` | `Error::PoolTimeout`, `ResultUnknown`, `IncompleteWrite` |
 
 A caller that supplies its own transport owns connection pooling for it: the SDK applies no

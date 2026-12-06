@@ -14,6 +14,30 @@ guide wins; fix this file.
 - `User-Agent: sbbox-<lang>-sdk/<version>` on every request.
 - Killed sandboxes answer `404 sandbox not found` everywhere, like unknown ids.
 
+## Keyless access (OIDC)
+
+A CI job or a Kubernetes workload can get an API key without storing one. The account's owner
+makes a **trust rule** (API keys settings → Trust rules; available where keyless access is
+enabled for the account): an issuer (GitHub Actions, GitLab.com, or an AKS / EKS / GKE cluster),
+the exact token subjects it trusts, and what the key may do. The rule has an `audience`
+(`gsk/tr-…`). The workload asks its platform for an OIDC token **with that audience** and
+exchanges it — on the API's origin, not under `/api/sb-box/v1`:
+
+| Method / path | Request | Response |
+|---|---|---|
+| `POST {origin}/api/oidc/exchange` | `Authorization: Bearer <OIDC token>`, no body | `201 {"status":"ok","data":{"api_key","key_id","expires_in" (s),"scopes":[…],"rule"}}`; `401 {"detail":"token refused"}` (says nothing more: issuer, subject, audience or lifetime did not match a rule); `404` (the audience names no usable rule); `429` / `503` with `Retry-After` |
+
+The key is used like any other (`X-Api-Key`), lives `expires_in` seconds (10 min – 6 h, set by
+the rule), works only for what the rule grants, and stops working when the rule is deleted. A
+token can be exchanged more than once while it is valid; exchange once per run and renew
+shortly before `expires_in`. Subjects are compared exactly — use the `sub` the platform really
+puts in the token (GitHub's may carry ids: `repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/<branch>`).
+
+SDKs: a constructor that takes the token (or a function returning a fresh one), exchanges on
+first use, renews before expiry, and exchanges once more when a key is answered `401`; a helper
+that asks GitHub Actions for the job's token (`ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`,
+`permissions: id-token: write`). The key is never logged or shown by `repr`.
+
 ## Error envelope
 
 Two shapes, by route:

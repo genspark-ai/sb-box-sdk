@@ -32,6 +32,12 @@ Commands
   async client), same `CommandResult`.
 - `BackgroundCommand.result()` → `CommandResult`; `.stdout` / `.stderr` hold what `connect()` saw.
 
+Keyless access (OIDC)
+- `Client.from_oidc(token)` / `AsyncClient.from_oidc(token)`: no stored key — the workload's OIDC
+  token (or a callable returning a fresh one) is exchanged for a short-lived key on first use,
+  renewed before it expires, and exchanged once more when a key is answered 401.
+- `sbbox.github_actions_token(audience)`; `OidcError`; `sbbox.oidc.exchange()` for a single exchange.
+
 Other
 - Package classifier: `Development Status :: 5 - Production/Stable` (was Beta).
 

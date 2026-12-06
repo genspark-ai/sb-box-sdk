@@ -33,6 +33,7 @@ from .errors import (
     ValidationError,
     WaitTimeout,
 )
+from .oidc import ExchangedKey, OidcAuth, OidcError, github_actions_token
 from .sandboxes import (
     AsyncBackgroundCommand,
     AsyncPty,
@@ -81,6 +82,7 @@ __all__ = [
     "CommandTimeoutError",
     "ConflictError",
     "DiskLostError",
+    "ExchangedKey",
     "ExecEvent",
     "FileEntry",
     "ForbiddenError",
@@ -96,6 +98,8 @@ __all__ = [
     "Migration",
     "NetworkConfig",
     "NotFoundError",
+    "OidcAuth",
+    "OidcError",
     "PlanRequiredError",
     "PoolTimeoutError",
     "ProcessInfo",
@@ -119,4 +123,5 @@ __all__ = [
     "ValidationError",
     "WaitTimeout",
     "__version__",
+    "github_actions_token",
 ]
