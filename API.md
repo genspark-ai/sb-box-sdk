@@ -25,18 +25,38 @@ exchanges it — on the API's origin, not under `/api/sb-box/v1`:
 
 | Method / path | Request | Response |
 |---|---|---|
-| `POST {origin}/api/oidc/exchange` | `Authorization: Bearer <OIDC token>`, no body | `201 {"status":"ok","data":{"api_key","key_id","expires_in" (s),"scopes":[…],"rule"}}`; `401 {"detail":"token refused"}` (says nothing more: issuer, subject, audience or lifetime did not match a rule); `404` (the audience names no usable rule); `429` / `503` with `Retry-After` |
+| `POST {origin}/api/oidc/exchange` | `Authorization: Bearer <OIDC token>`, no body | `201 {"status":"ok","data":{"api_key","key_id","expires_in","scopes":[…],"rule"}}` |
 
-The key is used like any other (`X-Api-Key`), lives `expires_in` seconds (10 min – 6 h, set by
-the rule), works only for what the rule grants, and stops working when the rule is deleted. A
-token can be exchanged more than once while it is valid; exchange once per run and renew
-shortly before `expires_in`. Subjects are compared exactly — use the `sub` the platform really
-puts in the token (GitHub's may carry ids: `repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/<branch>`).
+| Status | Meaning | SDK error |
+|---|---|---|
+| `201` | key issued (`200` is accepted as success too) | — |
+| `401` | `{"detail":"token refused"}` — deliberately says nothing more: the issuer, subject, audience or lifetime did not match a rule. A `gsk/tr-…` audience that names no rule (unknown, or deleted) is also `401` | `AuthenticationError` |
+| `404` | the token's audience is not a trust rule's audience (`gsk/tr-…`), or keyless access is not available on this origin | `NotFoundError` |
+| `429` | too many exchanges, or too many unexpired keys for the rule; carries `Retry-After` | the language's general API error, with `retry_after` |
+| `503` | try again; may carry `Retry-After` | `ServerError`, with `retry_after` |
 
-SDKs: a constructor that takes the token (or a function returning a fresh one), exchanges on
-first use, renews before expiry, and exchanges once more when a key is answered `401`; a helper
-that asks GitHub Actions for the job's token (`ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`,
-`permissions: id-token: write`). The key is never logged or shown by `repr`.
+`expires_in` is a whole number of seconds (10 min – 6 h, set by the rule). The key is used like
+any other (`X-Api-Key`), works only for what the rule grants, and stops working when the rule is
+deleted. A token can be exchanged more than once while it is valid. Subjects are compared
+exactly — use the `sub` the platform really puts in the token (GitHub's may carry ids:
+`repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/<branch>`).
+
+SDKs — the same rules in every language:
+- A constructor takes either a token or a function returning a fresh one, and exchanges on first
+  use. An API key given together with it is an error; API-key environment variables are not read.
+- **Renewal**: a new key is fetched when the held one has less than `min(60 s, 10 % of
+  expires_in)` left. A missing `expires_in` is taken as 3600 s.
+- **`401` on a request**: with a token function, exchange once more and repeat the request once.
+  A body that can be sent only once (a stream) is not repeated: the `401` is returned and the
+  key is renewed for the next call. The WebSocket (PTY) handshake sends the current key; where
+  the language can see a refused handshake's status (Go, Rust) it is repeated once the same way.
+- **A fixed token is exchanged once.** When its key runs out (or is answered `401`) the SDK
+  raises instead of exchanging the same token again.
+- The exchange request carries the token only: no default headers, no request hook. It is never
+  retried automatically.
+- A helper asks GitHub Actions for the job's token (`ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`,
+  `permissions: id-token: write`).
+- Neither the token nor the key is logged, shown by `repr` / `Debug`, or echoed in an error.
 
 ## Error envelope
 
