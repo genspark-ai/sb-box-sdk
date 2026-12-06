@@ -48,7 +48,13 @@ struct EnvGuard {
 }
 
 impl EnvGuard {
-    const VARS: [&'static str; 3] = ["SBBOX_API_KEY", "GSK_API_KEY", "SBBOX_BASE_URL"];
+    const VARS: [&'static str; 5] = [
+        "SBBOX_API_KEY",
+        "GSK_API_KEY",
+        "SBBOX_BASE_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    ];
 
     fn clear() -> Self {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2378,4 +2384,637 @@ fn blocking_v03_surface() {
         serde_json::from_slice::<Value>(&reqs[0].body).unwrap()["region"],
         "westus2"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Keyless access (OIDC): a token is exchanged for a short-lived key.
+// ---------------------------------------------------------------------------------------
+
+/// What the mock of the API and of its exchange endpoint has seen and may do.
+struct KeylessState {
+    /// Tokens the exchange accepts.
+    accepted: Vec<&'static str>,
+    /// Keys issued so far (`gsk-key-1`, `gsk-key-2`, …).
+    issued: Vec<String>,
+    revoked: Vec<String>,
+    expires_in: Value,
+    /// Status of the exchange endpoint when it is not 201.
+    status: u16,
+    /// `Authorization` of every exchange, in order.
+    exchanges: Vec<String>,
+    /// Path of every exchange.
+    exchange_paths: Vec<String>,
+    /// `X-Api-Key` of every API request, in order.
+    calls: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Keyless(Arc<std::sync::Mutex<KeylessState>>);
+
+impl Keyless {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(KeylessState {
+            accepted: vec!["tok-1", "tok-2", "tok-3"],
+            issued: Vec::new(),
+            revoked: Vec::new(),
+            expires_in: json!(3600),
+            status: 201,
+            exchanges: Vec::new(),
+            exchange_paths: Vec::new(),
+            calls: Vec::new(),
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, KeylessState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn exchanges(&self) -> Vec<String> {
+        self.state().exchanges.clone()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.state().calls.clone()
+    }
+
+    fn revoke(&self, key: &str) {
+        self.state().revoked.push(key.to_owned());
+    }
+
+    async fn serve(&self) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(self.clone())
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A keyless client of the mock.
+    fn client(&self, server: &MockServer, token: impl Into<sbbox::OidcToken>) -> Client {
+        Client::builder()
+            .oidc_token(token)
+            .base_url(keyless_base(server))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+}
+
+fn keyless_base(server: &MockServer) -> String {
+    format!("{}/api/sb-box/v1", server.uri())
+}
+
+/// A token source that hands out `tokens` one after the other.
+fn tokens(tokens: &'static [&'static str]) -> sbbox::OidcToken {
+    let next = AtomicUsize::new(0);
+    sbbox::OidcToken::provider_sync(move || {
+        tokens
+            .get(next.fetch_add(1, Ordering::SeqCst))
+            .map(|t| (*t).to_owned())
+            .ok_or_else(|| Error::Oidc("no more tokens".into()))
+    })
+}
+
+impl Respond for Keyless {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let mut s = self.state();
+        if req.url.path().ends_with("/oidc/exchange") {
+            let auth = header_of(req, "authorization").unwrap_or_default();
+            s.exchanges.push(auth.clone());
+            s.exchange_paths
+                .push(format!("{} {}", req.method, req.url.path()));
+            assert!(req.body.is_empty(), "the exchange has no body");
+            if s.status != 201 {
+                return ResponseTemplate::new(s.status)
+                    .insert_header("Retry-After", "5")
+                    .set_body_json(json!({"detail": "come back"}));
+            }
+            let token = auth.strip_prefix("Bearer ").unwrap_or_default();
+            if !s.accepted.contains(&token) {
+                return ResponseTemplate::new(401)
+                    .set_body_json(json!({"detail": "token refused"}));
+            }
+            let key = format!("gsk-key-{}", s.issued.len() + 1);
+            s.issued.push(key.clone());
+            return ResponseTemplate::new(201)
+                // Long enough for requests started together to overlap the exchange.
+                .set_delay(Duration::from_millis(50))
+                .set_body_json(json!({"status": "ok", "data": {
+                    "api_key": key, "key_id": format!("k{}", s.issued.len()),
+                    "expires_in": s.expires_in, "scopes": ["gsk:sb-box"], "rule": "ci"}}));
+        }
+        let key = header_of(req, "x-api-key").unwrap_or_default();
+        s.calls.push(key.clone());
+        if !s.issued.contains(&key) || s.revoked.contains(&key) {
+            return ResponseTemplate::new(401).set_body_json(json!({"detail": "invalid api key"}));
+        }
+        if req.url.path().ends_with("/files/stream") {
+            return ResponseTemplate::new(200).set_body_json(json!({"written": req.body.len()}));
+        }
+        ResponseTemplate::new(200).set_body_json(record("sbx-1", "running"))
+    }
+}
+
+#[tokio::test]
+async fn keyless_the_token_is_exchanged_on_first_use_and_the_key_reused() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, "tok-1");
+    assert!(ex.exchanges().is_empty()); // nothing until the first request
+    assert_eq!(c.sandboxes().get("sbx-1").await.unwrap().id(), "sbx-1");
+    c.sandboxes().get("sbx-1").await.unwrap();
+    assert_eq!(ex.exchanges(), ["Bearer tok-1"]);
+    assert_eq!(ex.state().exchange_paths, ["POST /api/oidc/exchange"]);
+    assert_eq!(ex.calls(), ["gsk-key-1", "gsk-key-1"]);
+    // `Client::from_oidc` is the same client with default settings.
+    assert!(Client::from_oidc("tok-1").is_ok());
+}
+
+#[tokio::test]
+async fn keyless_a_provider_gives_a_fresh_token_for_each_exchange_and_the_key_is_renewed() {
+    let ex = Keyless::new();
+    ex.state().expires_in = json!(2);
+    let server = ex.serve().await;
+    let c = ex.client(&server, tokens(&["tok-1", "tok-2"]));
+    c.sandboxes().get("sbx-1").await.unwrap();
+    c.sandboxes().get("sbx-1").await.unwrap();
+    // The key nears its end (the last tenth of its life): the next request exchanges first.
+    tokio::time::sleep(Duration::from_millis(1850)).await;
+    c.sandboxes().get("sbx-1").await.unwrap();
+    assert_eq!(ex.exchanges(), ["Bearer tok-1", "Bearer tok-2"]);
+    assert_eq!(ex.calls(), ["gsk-key-1", "gsk-key-1", "gsk-key-2"]);
+}
+
+#[tokio::test]
+async fn keyless_a_key_refused_early_is_replaced_once() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, tokens(&["tok-1", "tok-2", "tok-3"]));
+    c.sandboxes().get("sbx-1").await.unwrap();
+    ex.revoke("gsk-key-1");
+    assert_eq!(c.sandboxes().get("sbx-1").await.unwrap().id(), "sbx-1");
+    assert_eq!(ex.calls(), ["gsk-key-1", "gsk-key-1", "gsk-key-2"]);
+    // Once only: a new key that is refused as well is the caller's to see.
+    ex.revoke("gsk-key-2");
+    ex.revoke("gsk-key-3");
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Authentication { .. }), "{e:?}");
+    assert_eq!(ex.exchanges().len(), 3);
+    assert_eq!(ex.calls()[3..], ["gsk-key-2", "gsk-key-3"]);
+}
+
+#[tokio::test]
+async fn keyless_a_fixed_token_is_not_exchanged_again_for_a_refused_key() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, sbbox::OidcToken::fixed("tok-1"));
+    c.sandboxes().get("sbx-1").await.unwrap();
+    ex.revoke("gsk-key-1");
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Authentication { .. }), "{e:?}");
+    assert_eq!(ex.exchanges().len(), 1);
+}
+
+#[tokio::test]
+async fn keyless_a_fixed_token_cannot_renew_and_says_so() {
+    let ex = Keyless::new();
+    ex.state().expires_in = json!(2);
+    let server = ex.serve().await;
+    let c = ex.client(&server, "tok-1");
+    c.sandboxes().get("sbx-1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Oidc(_)), "{e:?}");
+    assert!(e.to_string().contains("provider"), "{e}");
+    assert!(!e.is_transport() && e.status().is_none());
+    assert_eq!(ex.exchanges().len(), 1);
+    assert_eq!(ex.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn keyless_a_refused_token_is_an_authentication_error_that_says_what_to_check() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, "not-trusted");
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Authentication { .. }), "{e:?}");
+    assert_eq!(e.status(), Some(401));
+    let shown = format!("{e} {e:?}");
+    assert!(shown.contains("trust rule") && shown.contains("audience"));
+    assert!(!shown.contains("not-trusted"), "{shown}");
+    assert!(ex.calls().is_empty());
+}
+
+#[tokio::test]
+async fn keyless_an_exchange_that_cannot_decide_carries_retry_after() {
+    for status in [503, 429] {
+        let ex = Keyless::new();
+        ex.state().status = status;
+        let server = ex.serve().await;
+        let e = ex
+            .client(&server, "tok-1")
+            .sandboxes()
+            .get("sbx-1")
+            .await
+            .unwrap_err();
+        assert!(e.body().is_some() && !e.is_transport(), "{e:?}");
+        assert_eq!(e.status(), Some(status));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(5)));
+        assert_eq!(ex.exchanges().len(), 1); // the exchange itself is not retried
+    }
+}
+
+#[tokio::test]
+async fn keyless_an_exchange_that_cannot_connect_is_a_transport_error() {
+    // Nothing listens on the port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/api/sb-box/v1", listener.local_addr().unwrap());
+    drop(listener);
+    let e = sbbox::exchange_oidc_token("tok-secret", Some(&base))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Transport(_)) && e.is_transport(),
+        "{e:?}"
+    );
+    assert!(!format!("{e} {e:?}").contains("tok-secret"));
+}
+
+#[tokio::test]
+async fn keyless_the_key_never_shows_in_debug() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let key = sbbox::exchange_oidc_token("tok-1", Some(&keyless_base(&server)))
+        .await
+        .unwrap();
+    assert_eq!(key.api_key, "gsk-key-1");
+    assert_eq!(key.key_id.as_deref(), Some("k1"));
+    assert_eq!(key.scopes, ["gsk:sb-box"]);
+    assert_eq!(key.rule.as_deref(), Some("ci"));
+    assert_eq!(key.expires_in, Duration::from_secs(3600));
+    let shown = format!("{key:?}");
+    assert!(
+        shown.contains("<hidden>") && !shown.contains("gsk-key-1"),
+        "{shown}"
+    );
+    assert!(key.raw.get("api_key").is_none() && !key.raw.to_string().contains("gsk-key-1"));
+    assert_eq!(key.raw["rule"], "ci");
+
+    // Neither the token nor the key shows in the client, the builder or the source.
+    let source = sbbox::OidcToken::fixed("tok-1");
+    let builder = Client::builder()
+        .oidc_token(source.clone())
+        .base_url(keyless_base(&server));
+    let before = format!("{source:?} {builder:?}");
+    let c = builder.build().unwrap();
+    c.sandboxes().get("sbx-1").await.unwrap();
+    let shown = format!("{before} {c:?}");
+    assert!(
+        !shown.contains("tok-1") && !shown.contains("gsk-key-"),
+        "{shown}"
+    );
+
+    // An answer without a key is an error that does not quote the answer.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/oidc/exchange"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({"status": "ok", "data": {"key": "gsk-elsewhere"}})),
+        )
+        .mount(&server)
+        .await;
+    let e = sbbox::exchange_oidc_token("tok-1", Some(&keyless_base(&server)))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Oidc(_)), "{e:?}");
+    assert!(!e.to_string().contains("elsewhere"), "{e}");
+}
+
+#[test]
+fn keyless_the_exchange_lives_on_the_apis_origin() {
+    use sbbox::oidc::exchange_url;
+    assert_eq!(
+        exchange_url("https://www.example.com/api/sb-box/v1").unwrap(),
+        "https://www.example.com/api/oidc/exchange"
+    );
+    assert_eq!(
+        exchange_url("http://127.0.0.1:8080/api/sb-box/v1/").unwrap(),
+        "http://127.0.0.1:8080/api/oidc/exchange"
+    );
+    for bad in ["api.test/v1", "ftp://api.test/v1", ""] {
+        let e = exchange_url(bad).unwrap_err();
+        assert!(matches!(e, Error::Config(_)), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn keyless_builder_needs_no_key_and_takes_only_one_credential() {
+    let _env = EnvGuard::clear();
+    // No key anywhere: a keyless client still builds, and nothing is sent at build.
+    assert!(Client::from_oidc("tok-1").is_ok());
+    assert!(Client::builder()
+        .oidc_token(sbbox::OidcToken::github_actions("gsk/tr-abc"))
+        .build()
+        .is_ok());
+    let e = Client::builder()
+        .api_key(KEY)
+        .oidc_token("tok-1")
+        .build()
+        .unwrap_err();
+    assert!(matches!(e, Error::Config(_)), "{e:?}");
+    assert!(!e.to_string().contains("tok-1") && !e.to_string().contains(KEY));
+    let e = Client::builder()
+        .oidc_token("tok-1")
+        .base_url("api.test/v1")
+        .build()
+        .unwrap_err();
+    assert!(matches!(e, Error::Config(_)), "{e:?}");
+}
+
+#[test]
+fn keyless_github_actions_token() {
+    let _env = EnvGuard::clear();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header("authorization", "Bearer runner-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"value": "gh-oidc-token"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/denied"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("runner-token"))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    let e = rt
+        .block_on(sbbox::github_actions_token("gsk/tr-abc"))
+        .unwrap_err();
+    assert!(matches!(e, Error::Oidc(_)), "{e:?}");
+    assert!(e.to_string().contains("id-token: write"), "{e}");
+
+    // A URL that already has a query: the audience is appended to it, percent-encoded.
+    std::env::set_var(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        format!("{}/token?api-version=2", server.uri()),
+    );
+    std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-token");
+    let token = rt
+        .block_on(sbbox::github_actions_token("gsk/tr-abc"))
+        .unwrap();
+    assert_eq!(token, "gh-oidc-token");
+    // A URL without one.
+    std::env::set_var(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        format!("{}/token", server.uri()),
+    );
+    rt.block_on(sbbox::github_actions_token("gsk/tr abc"))
+        .unwrap();
+    let seen = rt.block_on(server.received_requests()).unwrap();
+    let queries: Vec<_> = seen.iter().map(|r| r.url.query().unwrap_or("")).collect();
+    assert_eq!(
+        queries,
+        [
+            "api-version=2&audience=gsk%2Ftr-abc",
+            "audience=gsk%2Ftr%20abc"
+        ]
+    );
+
+    // Refused by GitHub: says so, without the request token.
+    std::env::set_var(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        format!("{}/denied", server.uri()),
+    );
+    let e = rt
+        .block_on(sbbox::github_actions_token("gsk/tr-abc"))
+        .unwrap_err();
+    assert!(matches!(e, Error::Oidc(_)), "{e:?}");
+    assert!(e.to_string().contains("403") && !e.to_string().contains("runner-token"));
+
+    // As the token source of a client: one job token per exchange.
+    std::env::set_var(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        format!("{}/token", server.uri()),
+    );
+    let ex = Keyless::new();
+    ex.state().accepted.push("gh-oidc-token");
+    let api = rt.block_on(ex.serve());
+    let c = ex.client(&api, sbbox::OidcToken::github_actions("gsk/tr-abc"));
+    rt.block_on(c.sandboxes().get("sbx-1")).unwrap();
+    assert_eq!(ex.exchanges(), ["Bearer gh-oidc-token"]);
+}
+
+#[tokio::test]
+async fn keyless_async_provider_exchanges_renews_and_replaces() {
+    let ex = Keyless::new();
+    ex.state().expires_in = json!(2);
+    let server = ex.serve().await;
+    let next = Arc::new(AtomicUsize::new(0));
+    let source = sbbox::OidcToken::provider(move || {
+        let next = next.clone();
+        async move {
+            tokio::task::yield_now().await;
+            Ok(format!("tok-{}", next.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+    });
+    let c = ex.client(&server, source);
+    assert_eq!(c.sandboxes().get("sbx-1").await.unwrap().id(), "sbx-1");
+    tokio::time::sleep(Duration::from_millis(1850)).await;
+    c.sandboxes().get("sbx-1").await.unwrap();
+    ex.revoke("gsk-key-2");
+    c.sandboxes().get("sbx-1").await.unwrap();
+    assert_eq!(
+        ex.calls(),
+        ["gsk-key-1", "gsk-key-2", "gsk-key-2", "gsk-key-3"]
+    );
+    assert_eq!(
+        ex.exchanges(),
+        ["Bearer tok-1", "Bearer tok-2", "Bearer tok-3"]
+    );
+}
+
+#[tokio::test]
+async fn keyless_a_token_source_that_fails_fails_the_call() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(
+        &server,
+        sbbox::OidcToken::provider_sync(|| Err(Error::Oidc("no token file".into()))),
+    );
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(
+        matches!(&e, Error::Oidc(m) if m == "no token file"),
+        "{e:?}"
+    );
+    let c = ex.client(&server, sbbox::OidcToken::provider_sync(|| Ok("  ".into())));
+    let e = c.sandboxes().get("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Oidc(_)), "{e:?}");
+    assert!(ex.exchanges().is_empty() && ex.calls().is_empty());
+}
+
+#[tokio::test]
+async fn keyless_concurrent_first_requests_share_one_exchange() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, tokens(&["tok-1", "tok-2", "tok-3"]));
+    let sandboxes = c.sandboxes();
+    let results = futures_util::future::join_all((0..20).map(|_| sandboxes.get("sbx-1"))).await;
+    assert!(results.iter().all(|r| r.is_ok()));
+    assert_eq!(ex.exchanges(), ["Bearer tok-1"]);
+    assert_eq!(ex.calls().len(), 20);
+    assert!(ex.calls().iter().all(|k| k == "gsk-key-1"));
+
+    // The same when the key they all hold is refused: one more exchange, not twenty.
+    ex.revoke("gsk-key-1");
+    let results = futures_util::future::join_all((0..20).map(|_| sandboxes.get("sbx-1"))).await;
+    assert!(results.iter().all(|r| r.is_ok()));
+    assert_eq!(ex.exchanges(), ["Bearer tok-1", "Bearer tok-2"]);
+}
+
+#[tokio::test]
+async fn keyless_file_writes_after_a_refused_key() {
+    let ex = Keyless::new();
+    let server = ex.serve().await;
+    let c = ex.client(&server, tokens(&["tok-1", "tok-2", "tok-3"]));
+    let sb = c.sandboxes().get("sbx-1").await.unwrap();
+
+    // Bytes in memory go out again with the new key.
+    ex.revoke("gsk-key-1");
+    assert_eq!(sb.files().write("/a", "hello", None).await.unwrap(), 5);
+    assert_eq!(ex.calls()[1..], ["gsk-key-1", "gsk-key-2"]);
+
+    // A stream can be sent only once: this call fails, the next one has a new key.
+    ex.revoke("gsk-key-2");
+    let e = sb
+        .files()
+        .write_stream("/b", chunks(&["hel", "lo"]), Some(5), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Authentication { .. }), "{e:?}");
+    let n = sb
+        .files()
+        .write_stream("/b", chunks(&["hel", "lo"]), Some(5), None)
+        .await
+        .unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(ex.calls()[3..], ["gsk-key-2", "gsk-key-3"]);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn keyless_blocking_client() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ex = Keyless::new();
+    let server = rt.block_on(ex.serve());
+    let c = sbbox::blocking::Client::build(
+        Client::builder()
+            .oidc_token(tokens(&["tok-1", "tok-2"]))
+            .base_url(keyless_base(&server)),
+    )
+    .unwrap();
+    assert_eq!(c.get_sandbox("sbx-1").unwrap().id(), "sbx-1");
+    ex.revoke("gsk-key-1");
+    assert_eq!(c.get_sandbox("sbx-1").unwrap().id(), "sbx-1");
+    assert_eq!(ex.exchanges(), ["Bearer tok-1", "Bearer tok-2"]);
+    assert_eq!(ex.calls(), ["gsk-key-1", "gsk-key-1", "gsk-key-2"]);
+    assert!(sbbox::blocking::Client::from_oidc("tok-1").is_ok());
+}
+
+/// The WebSocket PTY of a keyless client: the key goes on the handshake, and a handshake
+/// answered `401` is tried once more with a new key.
+#[cfg(feature = "ws")]
+#[tokio::test]
+async fn keyless_ws_pty() {
+    use futures_util::SinkExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/sb-box/v1", listener.local_addr().unwrap());
+    let issued = Arc::new(AtomicUsize::new(0));
+    let ws_keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = ws_keys.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (issued, seen) = (issued.clone(), seen.clone());
+            tokio::spawn(async move {
+                // Look at the request head without taking it off the socket.
+                let mut buf = [0u8; 8192];
+                let head = loop {
+                    let n = sock.peek(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if head.contains("\r\n\r\n") {
+                        break head;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                if head.contains("upgrade: websocket") {
+                    let check = |req: &Request, resp: Response| {
+                        let key = req
+                            .headers()
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        seen.lock().unwrap().push(key.clone());
+                        if key == "gsk-key-2" {
+                            return Ok(resp);
+                        }
+                        let mut refused = ErrorResponse::new(Some("invalid api key".into()));
+                        *refused.status_mut() = reqwest::StatusCode::UNAUTHORIZED;
+                        Err(refused)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(sock, check).await else {
+                        return;
+                    };
+                    let _first = ws.next().await;
+                    let _ = ws
+                        .send(Message::Text(r#"{"type":"exit","exitCode":0}"#.into()))
+                        .await;
+                    return;
+                }
+                let body = if head.starts_with("post /api/oidc/exchange ") {
+                    let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({"status": "ok", "data": {"api_key": format!("gsk-key-{n}"), "expires_in": 3600}})
+                } else {
+                    record("sbx-1", "running")
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let c = Client::builder()
+        .oidc_token(tokens(&["tok-1", "tok-2"]))
+        .base_url(base)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let sb = c.sandboxes().get("sbx-1").await.unwrap();
+    let mut pty = sb.pty().connect_ws(&PtyOptions::default()).await.unwrap();
+    assert!(matches!(
+        pty.next().await,
+        Some(Ok(ExecEvent::Exit { exit_code: 0 }))
+    ));
+    assert_eq!(*ws_keys.lock().unwrap(), ["gsk-key-1", "gsk-key-2"]);
 }

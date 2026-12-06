@@ -118,6 +118,66 @@ checked against what the sandbox stored (`Error::IncompleteWrite`).
 - **`exec` is never retried.** On `Error::ResultUnknown`, look at the sandbox before running
   the command again.
 
+## Keyless access from CI (OIDC)
+
+No key in your pipeline: make a trust rule for the job's identity in the API keys settings
+(where keyless access is enabled for your account), then let the job exchange its own OIDC
+token for a short-lived key.
+
+```yaml
+# .github/workflows/ci.yml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # lets the job ask GitHub for its OIDC token
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo run --release
+```
+
+```rust
+use sbbox::{Client, CreateSandboxRequest, ExecOptions, OidcToken};
+
+const AUDIENCE: &str = "gsk/tr-…"; // shown on the trust rule
+
+#[tokio::main]
+async fn main() -> sbbox::Result<()> {
+    // GitHub Actions job with `permissions: id-token: write`
+    let client = Client::from_oidc(OidcToken::github_actions(AUDIENCE))?;
+    let sb = client.sandboxes().create(&CreateSandboxRequest::base()).await?;
+    println!("{}", sb.exec("echo hello", &ExecOptions::default()).await?.stdout);
+    sb.kill().await?;
+    Ok(())
+}
+```
+
+Nothing is sent when the client is built: the token is exchanged on the first request, the key
+is renewed shortly before it expires, and it is replaced once when a request is answered `401`.
+Give the client a source that can return a fresh token each time it renews; a fixed token
+(`Client::from_oidc("eyJ…")`, `OidcToken::fixed(..)`) works for one short job. Any OIDC token
+works the same way:
+
+```rust
+// GitLab `id_tokens`, or any token your platform hands you through an async call
+let source = OidcToken::provider(|| async { fetch_token().await });
+// a Kubernetes projected service-account token, read from its file each time
+let source = OidcToken::provider_sync(|| Ok(std::fs::read_to_string("/var/run/secrets/tokens/sbbox")?));
+
+let client = Client::builder().oidc_token(source).timeout(Duration::from_secs(30)).build()?;
+```
+
+The rule's subjects must equal the token's `sub` exactly. A refused token is
+`Error::Authentication`; a key that expired and cannot be renewed (a fixed token) is
+`Error::Oidc`, as is a token that could not be obtained. `sbbox::github_actions_token(audience)`
+returns the job's token by itself, and `sbbox::exchange_oidc_token(token, base_url)` does a
+single exchange (`ExchangedKey { api_key, key_id, expires_in, scopes, rule, raw }`). Neither
+the token nor the key appears in error messages or `Debug` output. The `blocking` client
+(`blocking::Client::from_oidc(..)`) and the WebSocket PTY work the same way. A streamed file
+write (`write_stream`, `upload`) that is answered `401` is not sent a second time — its body is
+gone — but the key is renewed, so repeating the call works.
+
 ## Errors
 
 Everything returns `sbbox::Result<T>`; `sbbox::Error` has one variant per API condition:
@@ -142,6 +202,7 @@ Everything returns `sbbox::Result<T>`; `sbbox::Error` has one variant per API co
 | `IncompleteWrite { path, expected, written }` | a file write stored a different number of bytes than were sent |
 | `Command { message, stage }` | `exec_with`: the command stream reported a failure other than a timeout |
 | `Io` | `files().upload` / `download`: the local file could not be read or written |
+| `Oidc` | keyless access: the OIDC token could not be obtained, or the key it bought expired and cannot be renewed |
 | `TemplateBuild`, `WaitTimeout`, `Config` | client-side |
 
 Every API variant carries an `ApiErrorBody` (`status`, `code`, `message`, raw `detail`,
@@ -155,6 +216,7 @@ redacted from every error message.
 | Setting | Builder | Environment | Default |
 |---|---|---|---|
 | API key | `.api_key(..)` | `SBBOX_API_KEY`, then `GSK_API_KEY` | required |
+| Keyless (OIDC) | `.oidc_token(source)`, `Client::from_oidc(source)` | — | instead of an API key: the token is exchanged for a short-lived key |
 | Base URL | `.base_url(..)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | Timeout | `.timeout(Duration)` | — | 60 s per request |
 | Retries | `.retries(n)` | — | 3 |

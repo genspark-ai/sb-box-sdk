@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -24,26 +25,39 @@ pub struct WsPty {
 
 impl WsPty {
     pub(crate) async fn connect(t: Arc<Transport>, url: &str, opts: &PtyOptions) -> Result<Self> {
-        let mut req = url.into_client_request().map_err(Error::transport)?;
-        req.headers_mut()
-            .insert("X-Api-Key", t.api_key.parse().map_err(Error::transport)?);
-        req.headers_mut().insert(
-            reqwest::header::USER_AGENT,
-            t.user_agent.parse().map_err(Error::transport)?,
-        );
-        for (name, value) in &t.headers {
-            if !req.headers().contains_key(name.as_str()) {
-                req.headers_mut().insert(
-                    name.as_str()
-                        .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
-                        .map_err(Error::transport)?,
-                    value.as_bytes().try_into().map_err(Error::transport)?,
-                );
+        let mut renewed = false;
+        let ws = loop {
+            let key = t.auth.key().await?;
+            let mut req = url.into_client_request().map_err(Error::transport)?;
+            req.headers_mut()
+                .insert("X-Api-Key", key.parse().map_err(Error::transport)?);
+            req.headers_mut().insert(
+                reqwest::header::USER_AGENT,
+                t.user_agent.parse().map_err(Error::transport)?,
+            );
+            for (name, value) in &t.headers {
+                if !req.headers().contains_key(name.as_str()) {
+                    req.headers_mut().insert(
+                        name.as_str()
+                            .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
+                            .map_err(Error::transport)?,
+                        value.as_bytes().try_into().map_err(Error::transport)?,
+                    );
+                }
             }
-        }
-        let (ws, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(Error::transport)?;
+            match tokio_tungstenite::connect_async(req).await {
+                Ok((ws, _)) => break ws,
+                // A keyless client's key was revoked or expired early: one fresh exchange,
+                // one more try.
+                Err(WsError::Http(resp))
+                    if resp.status().as_u16() == 401 && !renewed && t.auth.renewable() =>
+                {
+                    renewed = true;
+                    t.auth.renew(&key).await?;
+                }
+                Err(e) => return Err(Error::transport(e)),
+            }
+        };
         let (mut tx, rx) = ws.split();
         let mut first = json!({
             "command": opts.command.clone().unwrap_or_else(|| vec!["/bin/bash".into()]),

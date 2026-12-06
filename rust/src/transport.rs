@@ -14,6 +14,7 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{redact, Error, Result};
+use crate::oidc::OidcAuth;
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://www.genspark.ai/api/sb-box/v1";
 pub(crate) const USER_AGENT: &str = concat!(
@@ -50,6 +51,9 @@ pub(crate) struct Call {
     pub long: bool,
     /// A failure after the request was sent is [`Error::ResultUnknown`].
     pub unknown: bool,
+    /// The body can be sent only once (a stream): the request is not sent again with a new
+    /// key after a `401`.
+    pub once: bool,
 }
 
 impl Call {
@@ -61,6 +65,7 @@ impl Call {
             deadline: timeout,
             long: false,
             unknown: false,
+            once: false,
         }
     }
     /// A long-running call (exec, streams, file transfer, wait).
@@ -72,6 +77,10 @@ impl Call {
     }
     pub fn result_unknown(mut self) -> Self {
         self.unknown = true;
+        self
+    }
+    pub fn once(mut self) -> Self {
+        self.once = true;
         self
     }
     pub fn deadline(mut self, deadline: Duration) -> Self {
@@ -89,6 +98,46 @@ pub(crate) struct RequestHook(pub Arc<HookFn>);
 impl fmt::Debug for RequestHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RequestHook(..)")
+    }
+}
+
+/// Where the API key of a request comes from.
+pub(crate) enum Auth {
+    /// A key the caller holds.
+    Key(String),
+    /// A short-lived key obtained for an OIDC token.
+    Oidc(OidcAuth),
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Auth::Key(_) => f.write_str("Key(<hidden>)"),
+            Auth::Oidc(o) => o.fmt(f),
+        }
+    }
+}
+
+impl Auth {
+    /// The key to put on a request; a keyless client exchanges or renews first when needed.
+    pub async fn key(&self) -> Result<String> {
+        match self {
+            Auth::Key(k) => Ok(k.clone()),
+            Auth::Oidc(o) => o.key(None).await,
+        }
+    }
+
+    /// Whether a key that was answered `401` can be replaced by a new one.
+    pub fn renewable(&self) -> bool {
+        matches!(self, Auth::Oidc(o) if o.renewable())
+    }
+
+    /// Replace the key `refused` (unless another request already did).
+    pub async fn renew(&self, refused: &str) -> Result<()> {
+        match self {
+            Auth::Key(_) => Ok(()),
+            Auth::Oidc(o) => o.key(Some(refused)).await.map(|_| ()),
+        }
     }
 }
 
@@ -120,7 +169,7 @@ pub(crate) struct Transport {
     pub headers: HeaderMap,
     pub hook: Option<RequestHook>,
     pub base_url: String,
-    pub api_key: String,
+    pub auth: Auth,
     pub timeout: Duration,
     pub retries: u32,
     pub user_agent: String,
@@ -212,13 +261,16 @@ impl Transport {
         let retry = call.retry;
         let start = tokio::time::Instant::now();
         let mut attempt: u32 = 0;
+        let mut renewed = false;
         loop {
             attempt += 1;
+            // Before taking a pool slot: a keyless client may have to exchange first.
+            let key = self.auth.key().await?;
             let permit = self.acquire(pool, &method, path).await?;
             let rb = pool
                 .http
                 .request(method.clone(), self.url(path))
-                .header("X-Api-Key", &self.api_key)
+                .header("X-Api-Key", &key)
                 .header(reqwest::header::USER_AGENT, &self.user_agent)
                 .timeout(call.timeout);
             let req = self.finish(decorate(rb))?;
@@ -232,6 +284,22 @@ impl Transport {
                         .get("x-request-id")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
+                    if status.as_u16() == 401 && !renewed && self.auth.renewable() {
+                        // A keyless client's key was revoked or expired early: one fresh
+                        // exchange, one more try (a `401` means the request was not acted
+                        // on). A body that cannot be sent again fails this call, but the
+                        // next one has the new key.
+                        renewed = true;
+                        if !call.once {
+                            attempt -= 1;
+                            drop(resp);
+                            drop(permit);
+                            self.auth.renew(&key).await?;
+                            continue;
+                        }
+                        // The 401 is what the caller needs to see, whatever the exchange says.
+                        let _ = self.auth.renew(&key).await;
+                    }
                     let transient = matches!(status.as_u16(), 502..=504);
                     let again = match retry {
                         Retry::Never => false,

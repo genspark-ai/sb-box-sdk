@@ -673,12 +673,23 @@ impl Files<'_> {
             NO_DEADLINE
         };
         let suffix = format!("files/stream?{}", q(path, user));
+        // A keyless client may send the request a second time with a new key (`401`): keep
+        // what is in memory to send again; a stream can be sent only once.
+        let again: Option<Bytes> = if self.sb.t.auth.renewable() {
+            body.as_bytes().map(Bytes::copy_from_slice)
+        } else {
+            None
+        };
         let mut body = Some(body);
+        let mut call = Call::long(Retry::Never, timeout);
+        if again.is_none() {
+            call = call.once();
+        }
         let prepared = self
             .sb
             .t
             .execute(
-                Call::long(Retry::Never, timeout),
+                call,
                 reqwest::Method::POST,
                 &self.sb.p(&suffix),
                 |mut rb| {
@@ -688,8 +699,11 @@ impl Files<'_> {
                     if let (None, Some(n)) = (in_memory, size) {
                         rb = rb.header(reqwest::header::CONTENT_LENGTH, n);
                     }
-                    // Never retried, so the body is taken exactly once.
-                    rb.body(body.take().unwrap_or_default())
+                    // Never retried, so a body that cannot be sent again is taken exactly once.
+                    match &again {
+                        Some(bytes) => rb.body(bytes.clone()),
+                        None => rb.body(body.take().unwrap_or_default()),
+                    }
                 },
             )
             .await?;

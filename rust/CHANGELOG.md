@@ -53,7 +53,18 @@ For services that drive many sandboxes from one process, plus guide parity
 - `BackgroundCommand::result(on_stdout, on_stderr)` → `CommandResult`; `stdout()` / `stderr()`
   hold what `connect*` saw.
 
-### Blocking
+### Keyless access (OIDC)
+- `Client::from_oidc(source)` / `ClientBuilder::oidc_token(source)`: no stored key — the
+  workload's OIDC token is exchanged for a short-lived key on the first request, the key is
+  renewed before it expires, and it is exchanged once more when a request is answered `401`.
+  `source` is an `OidcToken`: `fixed(token)` (also from `&str` / `String`; cannot renew),
+  `provider(async fn)`, `provider_sync(fn)` or `github_actions(audience)`.
+- `github_actions_token(audience)`; `exchange_oidc_token(token, base_url)` → `ExchangedKey`
+  for a single exchange; `oidc::exchange_url(base_url)`; `Error::Oidc`.
+- Works with `blocking::Client` (`from_oidc`) and the WebSocket PTY. A streamed file write
+  answered `401` is not sent again (the next call has the new key).
+- `Debug` of `Client` no longer prints the API key.
+
 - `blocking::Client::with_request_timeout`, `grow_sandbox_disk`, `migrate_sandbox`;
   `blocking::Sandbox::exec_with`, `exec_argv_with`, `grow_disk`, `migrate`, `upload_file`,
   `download_file`, `read_file_stream`, `write_files`.

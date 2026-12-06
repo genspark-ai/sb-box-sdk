@@ -60,6 +60,12 @@ impl Client {
         Self::from_async(crate::Client::new(api_key)?)
     }
 
+    /// Keyless: exchanges an OIDC token for a short-lived key (see
+    /// [`crate::Client::from_oidc`]). A token source runs on this client's runtime.
+    pub fn from_oidc(source: impl Into<crate::OidcToken>) -> Result<Self> {
+        Self::from_async(crate::Client::from_oidc(source)?)
+    }
+
     fn run<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }

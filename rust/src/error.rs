@@ -173,12 +173,46 @@ pub enum Error {
     /// A `wait`-style call exceeded its deadline.
     #[error("timed out waiting for {what}")]
     WaitTimeout { what: String },
+    /// Keyless access: the OIDC token could not be obtained, or no key can be had for it
+    /// (see [`crate::Client::from_oidc`]).
+    #[error("oidc: {0}")]
+    Oidc(String),
     /// Client-side configuration problem (missing key, bad URL, non-string metadata…).
     #[error("configuration error: {0}")]
     Config(String),
 }
 
 impl Error {
+    /// Append `hint` to the message of an API-originated error.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        if let Some(body) = self.body_mut() {
+            body.message = format!("{} ({hint})", body.message);
+        }
+        self
+    }
+
+    fn body_mut(&mut self) -> Option<&mut ApiErrorBody> {
+        match self {
+            Error::Validation { body, .. }
+            | Error::Authentication { body }
+            | Error::InsufficientCredits { body, .. }
+            | Error::PlanRequired { body, .. }
+            | Error::Forbidden { body }
+            | Error::NotFound { body }
+            | Error::RegionRetired { body, .. }
+            | Error::CommandTimeout { body, .. }
+            | Error::Limit { body, .. }
+            | Error::InterpreterUnavailable { body }
+            | Error::Conflict { body }
+            | Error::DiskLost { body, .. }
+            | Error::MemoryExpired { body, .. }
+            | Error::ClientDisconnected { body }
+            | Error::InterpreterStartFailed { body }
+            | Error::Server { body } => Some(body.as_mut()),
+            _ => None,
+        }
+    }
+
     /// The API body for API-originated variants.
     pub fn body(&self) -> Option<&ApiErrorBody> {
         match self {

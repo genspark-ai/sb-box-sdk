@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::oidc::{exchange_url, OidcAuth, OidcToken};
 use crate::sandboxes::Sandboxes;
 use crate::templates::Templates;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::transport::{Pool, RequestHook, Transport, DEFAULT_BASE_URL, USER_AGENT};
+use crate::transport::{Auth, Pool, RequestHook, Transport, DEFAULT_BASE_URL, USER_AGENT};
 use crate::types::{Limits, Regions, Usage};
 
 /// Size of one connection pool (see [`ClientBuilder::limits`] / [`ClientBuilder::long_limits`]).
@@ -62,6 +63,7 @@ pub struct Client {
 #[derive(Debug, Default)]
 pub struct ClientBuilder {
     api_key: Option<String>,
+    oidc: Option<OidcToken>,
     base_url: Option<String>,
     timeout: Option<Duration>,
     retries: Option<u32>,
@@ -79,6 +81,15 @@ impl ClientBuilder {
     /// API key (`gsk-…`). Falls back to `SBBOX_API_KEY`, then `GSK_API_KEY`.
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
+        self
+    }
+    /// Keyless access: instead of an API key, exchange the workload's OIDC token for a
+    /// short-lived key (see [`Client::from_oidc`]). `source` is an [`OidcToken`] or a plain
+    /// token (`&str` / `String`). No API key is needed, and none is read from the
+    /// environment; setting both this and [`api_key`](Self::api_key) is rejected by
+    /// [`build`](Self::build).
+    pub fn oidc_token(mut self, source: impl Into<OidcToken>) -> Self {
+        self.oidc = Some(source.into());
         self
     }
     /// Base URL. Falls back to `SBBOX_BASE_URL`, then `https://www.genspark.ai/api/sb-box/v1`.
@@ -162,23 +173,27 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client> {
-        let api_key = self
-            .api_key
-            .or_else(|| std::env::var("SBBOX_API_KEY").ok())
-            .or_else(|| std::env::var("GSK_API_KEY").ok())
-            .map(|k| k.trim().to_owned())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                Error::Config(
-                    "no API key: pass ClientBuilder::api_key or set SBBOX_API_KEY (or GSK_API_KEY)"
-                        .into(),
-                )
-            })?;
-        let base_url = self
-            .base_url
-            .or_else(|| std::env::var("SBBOX_BASE_URL").ok())
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+        let api_key = match (&self.oidc, self.api_key) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Config(
+                    "both api_key and oidc_token are set: use one of them".into(),
+                ))
+            }
+            (Some(_), None) => None,
+            (None, key) => Some(
+                key.or_else(|| std::env::var("SBBOX_API_KEY").ok())
+                    .or_else(|| std::env::var("GSK_API_KEY").ok())
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| {
+                        Error::Config(
+                            "no API key: pass ClientBuilder::api_key or set SBBOX_API_KEY (or GSK_API_KEY)"
+                                .into(),
+                        )
+                    })?,
+            ),
+        };
+        let base_url = resolve_base_url(self.base_url);
         let parsed = url::Url::parse(&base_url)
             .map_err(|e| Error::Config(format!("invalid base_url {base_url:?}: {e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -235,6 +250,16 @@ impl ClientBuilder {
             (None, Some(l)) => (make(limits)?, l),
             (None, None) => (make(limits)?, make(long_limits)?),
         };
+        let auth = match (api_key, self.oidc) {
+            (Some(key), _) => Auth::Key(key),
+            (None, Some(token)) => Auth::Oidc(OidcAuth::new(
+                token,
+                exchange_url(&base_url)?,
+                http.clone(),
+                user_agent.clone(),
+            )),
+            (None, None) => return Err(Error::Config("no API key".into())),
+        };
         Ok(Client {
             t: Arc::new(Transport {
                 short: Pool::new(http, short_max),
@@ -243,13 +268,21 @@ impl ClientBuilder {
                 headers,
                 hook: self.hook,
                 base_url: base_url.trim_end_matches('/').to_owned(),
-                api_key,
+                auth,
                 timeout: self.timeout.unwrap_or(Duration::from_secs(60)),
                 retries: self.retries.unwrap_or(3),
                 user_agent,
             }),
         })
     }
+}
+
+/// The base URL in use: the explicit one, else `SBBOX_BASE_URL`, else the default.
+pub(crate) fn resolve_base_url(explicit: Option<String>) -> String {
+    explicit
+        .or_else(|| std::env::var("SBBOX_BASE_URL").ok())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
 }
 
 impl Client {
@@ -266,6 +299,25 @@ impl Client {
     /// Client with an explicit key and default settings.
     pub fn new(api_key: impl Into<String>) -> Result<Self> {
         Self::builder().api_key(api_key).build()
+    }
+
+    /// A client that needs no stored key: it exchanges an OIDC token for a short-lived one.
+    ///
+    /// `source` is the OIDC token of the workload (a CI job, a Kubernetes service account)
+    /// or, better, an [`OidcToken`] that returns a fresh one each time — for example
+    /// [`OidcToken::github_actions`]. The token's audience must be the audience of a trust
+    /// rule of the account. Nothing is sent here: the key is obtained on the first request,
+    /// renewed shortly before it expires, and replaced once when a request is answered `401`.
+    /// For other settings use [`ClientBuilder::oidc_token`].
+    ///
+    /// ```no_run
+    /// # fn demo() -> sbbox::Result<()> {
+    /// use sbbox::{Client, OidcToken};
+    /// let client = Client::from_oidc(OidcToken::github_actions("gsk/tr-..."))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn from_oidc(source: impl Into<OidcToken>) -> Result<Self> {
+        Self::builder().oidc_token(source).build()
     }
 
     /// The base URL in use.
