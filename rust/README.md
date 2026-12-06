@@ -1,6 +1,6 @@
 # genspark-sbbox
 
-Rust SDK for [SB-Box](https://www.genspark.ai/sb-box) — cloud sandboxes for agents and code
+Rust SDK for [SB-Box](https://www.genspark.ai/sb-box/intro) — cloud sandboxes for agents and code
 execution. A sandbox starts in about a second, keeps its memory when frozen, and exposes
 commands, files, a stateful code interpreter and terminals over one API key.
 

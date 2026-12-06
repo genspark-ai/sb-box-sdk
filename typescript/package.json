@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "Official TypeScript/JavaScript SDK for Genspark SB-Box sandboxes",
   "license": "MIT",
-  "homepage": "https://www.genspark.ai/sb-box/docs",
+  "homepage": "https://www.genspark.ai/sb-box/intro",
   "keywords": [
     "genspark",
     "sb-box",
