@@ -2964,6 +2964,8 @@ async fn keyless_ws_pty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
                 if head.contains("upgrade: websocket") {
+                    // The handshake callback's error type is the WebSocket library's.
+                    #[allow(clippy::result_large_err)]
                     let check = |req: &Request, resp: Response| {
                         let key = req
                             .headers()
