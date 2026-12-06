@@ -2,10 +2,14 @@
 
     SBBOX_API_KEY=gsk-… [SBBOX_BASE_URL=…] python examples/smoke.py
 
+In a GitHub Actions job with ``permissions: id-token: write``, ``SBBOX_OIDC_AUDIENCE=gsk/tr-…``
+runs it keyless instead (the audience of a trust rule of the account).
+
 Creates from the public base image, runs a command, writes/reads a file, runs code, freezes (waiting
 for the frozen state), resumes, and kills. Never prints the key.
 """
 
+import os
 import sys
 import time
 from typing import Callable, TypeVar
@@ -24,7 +28,11 @@ def step(name: str, fn: Callable[[], T]) -> T:
 
 
 def main() -> int:
-    client = sbbox.Client()
+    audience = os.environ.get("SBBOX_OIDC_AUDIENCE")
+    if audience:
+        client = sbbox.Client.from_oidc(lambda: sbbox.github_actions_token(audience))
+    else:
+        client = sbbox.Client()
     print("base_url:", client.base_url)
     sb = step("create", lambda: client.sandboxes.create(metadata={"purpose": "sdk-smoke"}))
     try:

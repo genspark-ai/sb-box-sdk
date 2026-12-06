@@ -1,0 +1,73 @@
+name: e2e
+
+# Runs every SDK's smoke example against the real service, keyless: the job trades its own
+# GitHub OIDC token for a short-lived API key (see "Keyless access (OIDC)" in API.md).
+# It needs a trust rule on the account that pays for the run and the rule's audience in the
+# repository variable SBBOX_E2E_AUDIENCE; without the variable every job is skipped.
+# Never runs for pull requests: a rule trusts exact subjects, and only this repository's
+# main branch is one of them.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SBBOX_OIDC_AUDIENCE: ${{ vars.SBBOX_E2E_AUDIENCE }}
+
+jobs:
+  python:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: python } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install -e .
+      - run: python examples/smoke.py
+
+  typescript:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: typescript } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci
+      - run: npm run build
+      - run: npx --yes tsx examples/smoke.ts
+
+  go:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: go/examples } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go run ./smoke
+
+  rust:
+    if: vars.SBBOX_E2E_AUDIENCE != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: { run: { working-directory: rust } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --example smoke --all-features

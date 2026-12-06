@@ -2,6 +2,10 @@
 //
 //	SBBOX_API_KEY=gsk-… [SBBOX_BASE_URL=…] go run ./smoke
 //
+// In a GitHub Actions job with `permissions: id-token: write`,
+// SBBOX_OIDC_AUDIENCE=gsk/tr-… runs it keyless instead (the audience of a
+// trust rule of the account).
+//
 // create → exec → files → run code → freeze (wait) → resume → kill.
 // Output never includes the key.
 package main
@@ -27,7 +31,13 @@ func step(name string, err error) {
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	client, err := sbbox.New(sbbox.WithUserAgentSuffix("smoke"))
+	var client *sbbox.Client
+	var err error
+	if audience := os.Getenv("SBBOX_OIDC_AUDIENCE"); audience != "" {
+		client, err = sbbox.NewFromOIDC(sbbox.GitHubActionsTokenSource(audience), sbbox.WithUserAgentSuffix("smoke"))
+	} else {
+		client, err = sbbox.New(sbbox.WithUserAgentSuffix("smoke"))
+	}
 	step("client", err)
 
 	lim, err := client.Limits(ctx)
