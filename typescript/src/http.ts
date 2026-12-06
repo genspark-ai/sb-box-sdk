@@ -8,6 +8,29 @@ export const DEFAULT_POOL_TIMEOUT = 15
 export const DEFAULT_MAX_CONNECTIONS = 100
 export const DEFAULT_LONG_MAX_CONNECTIONS = 200
 
+export function env(name: string): string | undefined {
+  const p = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+  return p?.env?.[name]
+}
+
+/** The API base URL: the argument, then `SBBOX_BASE_URL`, then the production API; no trailing slash. */
+export function resolveBaseUrl(baseUrl?: string): string {
+  return (baseUrl ?? env('SBBOX_BASE_URL') ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
+}
+
+export function userAgent(suffix?: string): string {
+  return `sbbox-typescript-sdk/${SDK_VERSION} (+https://www.genspark.ai/sb-box/docs)` + (suffix ? ` ${suffix}` : '')
+}
+
+/**
+ * A key that is obtained and renewed at run time (keyless access) instead of the fixed `apiKey`.
+ * `apiKey(refused)` resolves to the key to send; `refused` is a key the API just answered `401`.
+ */
+export interface KeySource {
+  readonly renewable: boolean
+  apiKey(refused?: string): Promise<string>
+}
+
 /** Headers a caller may not replace through `defaultHeaders` (the SDK owns them). */
 const RESERVED_HEADERS = ['x-api-key', 'user-agent']
 
@@ -26,7 +49,10 @@ export interface OutgoingRequest {
 }
 
 export interface HttpOptions {
+  /** The fixed API key; ignored when `auth` is set. */
   apiKey: string
+  /** Supplies the key for every request instead of `apiKey`. */
+  auth?: KeySource
   baseUrl: string
   /** Default per-request timeout in seconds. */
   timeout: number
@@ -198,6 +224,11 @@ export class Http {
     this.poolTimeoutMs = pt === null || !Number.isFinite(pt) ? null : pt * 1000
   }
 
+  /** The API key to send now (for transports that do not go through `request`, e.g. a WebSocket). */
+  apiKey(): Promise<string> {
+    return this.opts.auth ? this.opts.auth.apiKey() : Promise.resolve(this.opts.apiKey)
+  }
+
   url(path: string, query?: RequestOptions['query']): string {
     const u = new URL(this.opts.baseUrl.replace(/\/+$/, '') + path)
     if (query) {
@@ -241,12 +272,19 @@ export class Http {
     const gate = opts.long ? this.longGate : this.gate
     const doFetch = (opts.long ? this.opts.longFetch : undefined) ?? this.opts.fetch
 
+    const auth = this.opts.auth
+    /** A key the API answered 401, to be replaced before the one extra try. */
+    let refusedKey: string | undefined
+    let reauthed = false
     let attempt = 0
     while (true) {
       attempt++
+      // Keyless access: the key is obtained (or renewed) before a slot is taken.
+      const key = auth ? await auth.apiKey(refusedKey) : undefined
       // Waiting for a slot has its own budget and its own error; it is never retried.
       const releaseSlot = await gate.acquire(this.poolTimeoutMs, `${method} ${path}`)
       const req: OutgoingRequest = { method, url, headers: { ...headers } }
+      if (key !== undefined) setHeader(req.headers, 'X-Api-Key', key)
       if (this.opts.onRequest) {
         try {
           await this.opts.onRequest(req)
@@ -318,6 +356,15 @@ export class Http {
       }
       const err = errorFromResponse(res.status, parsed, res.headers)
 
+      // The key was revoked or expired early: one fresh exchange, one more try. A 401 means the
+      // request was not carried out, so this is safe for calls that are otherwise never retried;
+      // a streamed body cannot be sent twice.
+      if (res.status === 401 && auth?.renewable && key !== undefined && !reauthed && !streamed) {
+        reauthed = true
+        refusedKey = key
+        attempt--
+        continue
+      }
       if (res.status === 503 && opts.retryOn503Until !== undefined) {
         const waitMs = (err.retryAfter ?? 2) * 1000
         if (Date.now() + waitMs <= opts.retryOn503Until) {

@@ -36,7 +36,7 @@ Reconnect to an existing sandbox with `await sbbox.sandboxes.get(id)`.
 
 | Option | Env var | Default |
 |---|---|---|
-| `apiKey` | `SBBOX_API_KEY` (or `GSK_API_KEY`) | — (required) |
+| `apiKey` | `SBBOX_API_KEY` (or `GSK_API_KEY`) | — (required, unless the client is made with `SbBox.fromOidc`) |
 | `baseUrl` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | `timeout` | | 60 s per request |
 | `retries` | | 3 retries (after the first attempt) for reads and idempotent lifecycle calls on 502/503/504 and connection errors; `0` disables. `create`, `exec`, `runCode`, file writes never retry |
@@ -48,6 +48,50 @@ Reconnect to an existing sandbox with `await sbbox.sandboxes.get(id)`.
 | `requestTimeout` (per call) | | `create / resume / rollback / clone / reset / migrate ({ requestTimeout })`: 120 s |
 
 Create a key in the Genspark console. All lifetimes in this SDK are **seconds**.
+
+## Keyless access from CI (OIDC)
+
+No key in your pipeline: make a trust rule for the job's identity in the API keys settings
+(where keyless access is enabled for your account), then let the job exchange its own OIDC
+token for a short-lived key.
+
+```yaml
+# .github/workflows/sandbox.yml
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # lets the job ask GitHub for its OIDC token
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && node run.mjs
+```
+
+```ts
+// run.mjs
+import { SbBox, githubActionsToken } from '@genspark/sb-box'
+
+const AUDIENCE = 'gsk/tr-…' // shown on the trust rule
+
+const sbbox = SbBox.fromOidc(() => githubActionsToken(AUDIENCE))
+const sandbox = await sbbox.sandboxes.create()
+console.log((await sandbox.exec('echo hello')).stdout)
+await sandbox.kill()
+```
+
+`fromOidc(token, options?)` takes every client option except `apiKey`. The token is exchanged on
+the first request (not when the client is made), the key is renewed shortly before it expires,
+and a request answered `401` gets one fresh exchange and one more try. Pass a function (sync or
+async) so the client can get a fresh token whenever it renews the key; a plain token string
+works for one short job. Any OIDC token works the same way (GitLab `id_tokens`, a Kubernetes
+projected service-account token read from its file). The rule's subjects must equal the token's
+`sub` exactly. A refused token throws `AuthenticationError`; a key that expired and cannot be
+renewed throws `OidcError`. `exchangeOidcToken(token, { baseUrl?, fetch?, timeout? })` does a
+single exchange and returns an `ExchangedKey` (`apiKey`, `keyId`, `expiresIn`, `scopes`, `rule`);
+the key is left out of `JSON.stringify` and `console.log` output.
 
 ## What's in the box
 
@@ -91,7 +135,7 @@ Every failure is an `SbBoxError` with `status`, `code`, `message`, `detail` (raw
 
 | Class | When |
 |---|---|
-| `AuthenticationError` | 401 — missing or invalid key |
+| `AuthenticationError` | 401 — missing or invalid key; with `fromOidc`, the OIDC token was refused |
 | `PlanRequiredError` (`plan`, `upgrade`) | 403 — your plan cannot do this |
 | `InsufficientCreditsError` (`balance`) | 402 |
 | `LimitError` (`limit`, `current`) | 409 — concurrency / spec / build limits |
@@ -103,6 +147,7 @@ Every failure is an `SbBoxError` with `status`, `code`, `message`, `detail` (raw
 | `ResultUnknownError` | the connection broke after an `exec` / `execStream` / `runCode` request was sent: the command may have run. An `SbBoxConnectionError` subclass; these calls are never retried for you |
 | `PoolTimeoutError` | no free slot within `poolTimeout`; nothing was sent. An `SbBoxConnectionError` subclass |
 | `IncompleteWriteError` (`path`, `expected`, `written`) | `files.write` stored a different number of bytes than were sent |
+| `OidcError` | keyless access: no OIDC token could be had (`githubActionsToken` outside a job with `id-token: write`), or the key expired and a plain-string token cannot renew it |
 | `ValidationError` | 400 / 422 |
 | `ServerError`, `SbBoxConnectionError` | 5xx, network / timeout |
 | `TemplateBuildError`, `WaitTimeoutError` | raised by the `wait*` helpers |

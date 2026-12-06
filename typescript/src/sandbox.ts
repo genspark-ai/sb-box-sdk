@@ -465,13 +465,14 @@ export class Pty {
   async connectWs(opts: PtyOptions = {}, handlers: PtyWsHandlers = {}): Promise<PtyWebSocket> {
     const url = new URL(this.http.url(`/sandboxes/${encodeURIComponent(this.sandboxId)}/ws/pty`))
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    const headers = { ...this.http.opts.defaultHeaders, 'X-Api-Key': this.http.opts.apiKey, 'User-Agent': this.http.opts.userAgent }
+    const apiKey = await this.http.apiKey()
+    const headers = { ...this.http.opts.defaultHeaders, 'X-Api-Key': apiKey, 'User-Agent': this.http.opts.userAgent }
 
     let ws: WsLike
     const G = globalThis as { WebSocket?: new (url: string, protocols?: string[]) => WsLike }
     if (G.WebSocket) {
       // Browser-style constructor cannot set headers: fall back to the query parameter.
-      url.searchParams.set('api_key', this.http.opts.apiKey)
+      url.searchParams.set('api_key', apiKey)
       ws = new G.WebSocket(url.toString())
     } else {
       let mod: { default?: unknown; WebSocket?: unknown }

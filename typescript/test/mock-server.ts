@@ -30,6 +30,26 @@ export interface MockState {
   migrateRetries: number
   /** When set, `POST files/stream` reports this byte count instead of the real one. */
   writtenOverride: number | null
+  /** The OIDC exchange (`POST /api/oidc/exchange`) and the keys it issued. */
+  oidc: OidcMock
+}
+
+export interface OidcMock {
+  /** Tokens the exchange accepts. */
+  accepted: Set<string>
+  /** Keys issued so far (`gsk-key-1`, `gsk-key-2`, …); each is accepted by the API until revoked. */
+  issued: string[]
+  revoked: Set<string>
+  expiresIn: number
+  /** Status of the exchange; anything but 201 / 200 answers that status with `Retry-After: 5`. */
+  status: number
+  /** Milliseconds the exchange takes to answer. */
+  delayMs: number
+  exchanges: Recorded[]
+}
+
+export function freshOidc(): OidcMock {
+  return { accepted: new Set(['tok-1', 'tok-2', 'tok-3']), issued: [], revoked: new Set(), expiresIn: 3600, status: 201, delayMs: 0, exchanges: [] }
 }
 
 function sandboxRecord(id: string, state = 'running') {
@@ -61,6 +81,7 @@ export async function startMock(): Promise<{ url: string; state: MockState; clos
   const state: MockState = {
     requests: [], freezeMode: '200', freezePolls: 0, cloneRetries: 0, flakyGets: 0, hangs: [], connectFromSeq: null,
     buildPolls: 2, buildOutcome: 'ready', files: new Map(), killed: new Set(), migrateRetries: 0, writtenOverride: null,
+    oidc: freshOidc(),
   }
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -89,9 +110,26 @@ export async function startMock(): Promise<{ url: string; state: MockState; clos
   }
 }
 
+function exchange(req: Recorded, res: http.ServerResponse, o: OidcMock) {
+  o.exchanges.push(req)
+  const answer = () => {
+    if (req.method !== 'POST') return send(res, 405, { detail: 'Method Not Allowed' })
+    if (o.status !== 201 && o.status !== 200) return send(res, o.status, { detail: 'come back' }, { 'retry-after': '5' })
+    const token = (req.headers.authorization ?? '').replace(/^Bearer /, '')
+    if (!o.accepted.has(token)) return send(res, 401, { detail: 'token refused' })
+    const key = `gsk-key-${o.issued.length + 1}`
+    o.issued.push(key)
+    return send(res, o.status, { status: 'ok', data: { api_key: key, key_id: `k${o.issued.length}`, expires_in: o.expiresIn, scopes: ['gsk:sb-box'], rule: 'ci' } })
+  }
+  if (o.delayMs > 0) setTimeout(answer, o.delayMs)
+  else answer()
+}
+
 function route(req: Recorded, res: http.ServerResponse, st: MockState) {
-  const key = req.headers['x-api-key'] ?? (req.headers.authorization ?? '').replace(/^Bearer /, '')
-  if (key !== KEY) return send(res, 401, { detail: 'invalid API key' })
+  if (req.path === '/api/oidc/exchange') return exchange(req, res, st.oidc)
+  const key = String(req.headers['x-api-key'] ?? (req.headers.authorization ?? '').replace(/^Bearer /, ''))
+  const exchanged = st.oidc.issued.includes(key) && !st.oidc.revoked.has(key)
+  if (key !== KEY && !exchanged) return send(res, 401, { detail: 'invalid API key' })
   const p = req.path.replace(/^\/api\/sb-box\/v1/, '')
   const m = req.method
   const j = (req.json ?? {}) as Record<string, unknown>

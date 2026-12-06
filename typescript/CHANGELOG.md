@@ -38,6 +38,14 @@ For services that drive many sandboxes from one process, plus guide parity
   `CommandResult`.
 - `BackgroundCommand.result()` → `CommandResult`; `.stdout` / `.stderr` hold what `connect()` saw.
 
+### Keyless access (OIDC)
+- `SbBox.fromOidc(token, options?)`: no stored key — the workload's OIDC token (or a function,
+  sync or async, returning a fresh one) is exchanged for a short-lived key on first use, renewed
+  before it expires, and exchanged once more when a key is answered 401. Concurrent requests
+  share one exchange. Takes every client option except `apiKey`.
+- `githubActionsToken(audience)`; `OidcError`; `exchangeOidcToken(token, { baseUrl, fetch, timeout })`
+  → `ExchangedKey` for a single exchange (the key is hidden from `JSON.stringify` / `util.inspect`).
+
 ## 0.1.2 — 2026-11-06
 
 ### Added
