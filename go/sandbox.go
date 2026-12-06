@@ -816,27 +816,39 @@ func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
 	if err != nil {
 		return nil, err
 	}
-	hdr := http.Header{}
-	for k, v := range c.headers {
-		hdr.Set(k, v)
+	key, err := c.authKey(ctx)
+	if err != nil {
+		release()
+		return nil, err
 	}
-	hdr.Set("X-Api-Key", c.apiKey)
-	hdr.Set("User-Agent", c.userAgent())
-	if c.hook != nil {
-		// The hook sees the handshake as the GET request it is.
-		hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+sbPath(p.sb.ID, "/ws/pty"), nil)
-		if err != nil {
-			release()
-			return nil, err
+	dial := func(key string) (*wsConn, error) {
+		hdr := http.Header{}
+		for k, v := range c.headers {
+			hdr.Set(k, v)
 		}
-		hreq.Header = hdr
-		if err := c.hook(hreq); err != nil {
-			release()
-			return nil, fmt.Errorf("sbbox: request hook: %w", err)
+		hdr.Set("X-Api-Key", key)
+		hdr.Set("User-Agent", c.userAgent())
+		if c.hook != nil {
+			// The hook sees the handshake as the GET request it is.
+			hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+sbPath(p.sb.ID, "/ws/pty"), nil)
+			if err != nil {
+				return nil, err
+			}
+			hreq.Header = hdr
+			if err := c.hook(hreq); err != nil {
+				return nil, fmt.Errorf("sbbox: request hook: %w", err)
+			}
+			hdr = hreq.Header
 		}
-		hdr = hreq.Header
+		return wsDial(ctx, u.String(), hdr, c.long)
 	}
-	conn, err := wsDial(ctx, u.String(), hdr, c.long)
+	conn, err := dial(key)
+	if err != nil && IsAuthentication(err) && c.oidc.renewable() {
+		// A keyless client's key was refused: one fresh exchange, one more try.
+		if key, err = c.oidc.replace(ctx, key); err == nil {
+			conn, err = dial(key)
+		}
+	}
 	if err != nil {
 		release()
 		return nil, err

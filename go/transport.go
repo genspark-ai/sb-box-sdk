@@ -62,7 +62,7 @@ func (c *Client) userAgent() string {
 	return ua
 }
 
-func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Request, error) {
+func (c *Client) newRequest(ctx context.Context, spec *requestSpec, apiKey string) (*http.Request, error) {
 	u := c.baseURL + spec.path
 	if len(spec.query) > 0 {
 		u += "?" + spec.query.Encode()
@@ -104,7 +104,7 @@ func (c *Client) newRequest(ctx context.Context, spec *requestSpec) (*http.Reque
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
-	req.Header.Set("X-Api-Key", c.apiKey)
+	req.Header.Set("X-Api-Key", apiKey)
 	req.Header.Set("User-Agent", c.userAgent())
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
@@ -264,10 +264,29 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 	if spec.long {
 		hc, gate = c.long, c.longGate
 	}
+	// A keyless client replaces a key the API refuses and sends the request
+	// once more. A body that was not buffered must be rewound for that; one
+	// that cannot be is not sent again.
+	var rewind func() error
+	replayable := spec.raw == nil || raw != nil
+	if c.oidc != nil && !replayable {
+		if s, ok := spec.raw.(io.Seeker); ok {
+			if off, err := s.Seek(0, io.SeekCurrent); err == nil {
+				rewind = func() error { _, err := s.Seek(off, io.SeekStart); return err }
+				replayable = true
+			}
+		}
+	}
+	rekeyed := false
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if raw != nil {
 			spec.raw = bytes.NewReader(raw)
+		}
+		// Before a pool slot is taken: an exchange in progress holds none.
+		key, err := c.authKey(ctx)
+		if err != nil {
+			return nil, err
 		}
 		// Waiting for a free connection has its own budget and is never
 		// retried: nothing has been sent, and the pool is simply full.
@@ -283,7 +302,7 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		if spec.sent {
 			rctx = st.attach(rctx)
 		}
-		req, err := c.newRequest(rctx, spec)
+		req, err := c.newRequest(rctx, spec, key)
 		if err != nil {
 			cancel()
 			release()
@@ -311,6 +330,19 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		cancel()
 		release()
 		lastErr = parseError(resp, body)
+		if resp.StatusCode == http.StatusUnauthorized && !rekeyed && replayable && c.oidc.renewable() {
+			// The key was revoked or expired early: one fresh exchange, one
+			// more try, which does not count as a retry.
+			rekeyed = true
+			if rewind != nil && rewind() != nil {
+				return nil, lastErr
+			}
+			if _, err := c.oidc.replace(ctx, key); err != nil {
+				return nil, err
+			}
+			attempt--
+			continue
+		}
 		if spec.honourRetryAfter && resp.StatusCode == 503 {
 			wait := 2 * time.Second
 			if e := unwrap(lastErr); e != nil && e.RetryAfter > 0 {

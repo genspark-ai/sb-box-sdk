@@ -45,6 +45,17 @@ For services that drive many sandboxes from one process, plus guide parity
 - `BackgroundCommand.Result(ctx, *ResultOptions)` → `*CommandResult`; `Stdout()` / `Stderr()`
   hold what `Connect` saw.
 
+### Keyless access (OIDC)
+- `NewFromOIDC(token TokenSource, opts...)`: no stored key — the workload's OIDC token is
+  exchanged for a short-lived key on the first request, renewed before it expires, and
+  exchanged once more when a request is answered 401. Concurrent requests share one exchange;
+  the WebSocket terminal uses the exchanged key too. Every option of `New` except `WithAPIKey`.
+- `TokenSource` (`func(ctx) (string, error)`), `GitHubActionsTokenSource(audience)`,
+  `GitHubActionsToken(ctx, audience)`, `StaticToken(token)` (one key, not renewable).
+- `ExchangeOIDCToken(ctx, token, opts...)` → `*ExchangedKey` for a single exchange; the key is
+  never shown by `fmt` or `encoding/json`.
+- `*OIDCError` (`IsOIDC`); a refused token is an `*AuthenticationError` that says what to check.
+
 ### Behaviour to be aware of
 - The default client now has its own transports and bounds calls in flight (100 short, 200
   long-running); before, it used `http.DefaultTransport` without a bound. Raise the limits if

@@ -5,6 +5,9 @@
 //	res, err := sb.Exec(ctx, []string{"echo", "hello"}, nil)
 //	defer sb.Kill(ctx)
 //
+// A CI job or a Kubernetes workload needs no stored key: NewFromOIDC
+// exchanges its OIDC token for a short-lived one.
+//
 // One Client is safe for concurrent use and is meant to be shared. Short calls
 // and long-running calls (exec, streams, run code, file transfer) use two
 // separate connection pools; see WithPoolLimits, WithLongPoolLimits and
@@ -42,6 +45,8 @@ type Client struct {
 	gate        *poolGate
 	longGate    *poolGate
 	owned       []*http.Client
+	// oidc is set on a keyless client (NewFromOIDC): the key comes from it.
+	oidc *oidcAuth
 
 	Templates *TemplatesService
 	Sandboxes *SandboxesService
@@ -127,7 +132,10 @@ func WithRetries(n int) Option { return func(c *Client) { c.retries = n } }
 func WithUserAgentSuffix(s string) Option { return func(c *Client) { c.uaSuffix = s } }
 
 // New builds a Client. It fails when no API key can be found.
-func New(opts ...Option) (*Client, error) {
+func New(opts ...Option) (*Client, error) { return newClient(false, opts) }
+
+// newClient builds the client; a keyless one (NewFromOIDC) has no stored key.
+func newClient(keyless bool, opts []Option) (*Client, error) {
 	c := &Client{timeout: 60 * time.Second, retries: 3, poolTimeout: defaultPoolTimeout}
 	for _, o := range opts {
 		o(c)
@@ -138,11 +146,17 @@ func New(opts ...Option) (*Client, error) {
 			return nil, fmt.Errorf("sbbox: WithDefaultHeaders may not set %q; use WithAPIKey / WithUserAgentSuffix", k)
 		}
 	}
-	if c.apiKey == "" {
-		c.apiKey = firstEnv("SBBOX_API_KEY", "GSK_API_KEY")
-	}
-	if c.apiKey == "" {
-		return nil, errors.New("sbbox: no API key: pass sbbox.WithAPIKey or set SBBOX_API_KEY (or GSK_API_KEY)")
+	if keyless {
+		if c.apiKey != "" {
+			return nil, errors.New("sbbox: WithAPIKey does not go with an OIDC token: the key comes from the exchange")
+		}
+	} else {
+		if c.apiKey == "" {
+			c.apiKey = firstEnv("SBBOX_API_KEY", "GSK_API_KEY")
+		}
+		if c.apiKey == "" {
+			return nil, errors.New("sbbox: no API key: pass sbbox.WithAPIKey or set SBBOX_API_KEY (or GSK_API_KEY)")
+		}
 	}
 	if c.baseURL == "" {
 		c.baseURL = firstEnv("SBBOX_BASE_URL")

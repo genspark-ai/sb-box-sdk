@@ -55,7 +55,7 @@ func main() {
 
 | Option | Environment | Default |
 |---|---|---|
-| `sbbox.WithAPIKey(key)` | `SBBOX_API_KEY`, then `GSK_API_KEY` | required |
+| `sbbox.WithAPIKey(key)` | `SBBOX_API_KEY`, then `GSK_API_KEY` | required (not with `NewFromOIDC`, see below) |
 | `sbbox.WithBaseURL(url)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | `sbbox.WithTimeout(d)` | — | 60 s per request |
 | `sbbox.WithRetries(n)` | — | 3 |
@@ -72,6 +72,62 @@ Retries: reads and idempotent lifecycle calls retry on 502/503/504 and connectio
 
 All durations sent to the API (`Timeout` on create / resume / exec / run code,
 `SetTimeout`) are **seconds**.
+
+## Keyless access from CI (OIDC)
+
+No key in your pipeline: make a trust rule for the job's identity in the API keys settings
+(where keyless access is enabled for your account), then let the job exchange its own OIDC
+token for a short-lived key.
+
+```go
+const audience = "gsk/tr-…" // shown on the trust rule
+
+// GitHub Actions job with `permissions: id-token: write`
+client, err := sbbox.NewFromOIDC(sbbox.GitHubActionsTokenSource(audience))
+if err != nil {
+	log.Fatal(err)
+}
+sb, err := client.Sandboxes.Create(ctx, sbbox.CreateOptions{})
+```
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # lets the job ask for its OIDC token
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go run ./ci/sandbox-tests   # no SBBOX_API_KEY secret
+```
+
+The token is exchanged on the first request (not in `NewFromOIDC`), the key is renewed shortly
+before it expires, and exchanged once more when a request is answered `401`. Concurrent
+requests share one exchange. `NewFromOIDC` takes every option of `New` except `WithAPIKey`,
+and does not read `SBBOX_API_KEY` / `GSK_API_KEY`.
+
+A `sbbox.TokenSource` is any `func(ctx context.Context) (string, error)` that returns a fresh
+token, so every OIDC issuer works the same way — GitLab `id_tokens` (read the variable), a
+Kubernetes projected service-account token (read its file on each call):
+
+```go
+client, err := sbbox.NewFromOIDC(func(ctx context.Context) (string, error) {
+	b, err := os.ReadFile("/var/run/secrets/tokens/sbbox") // audience: the rule's
+	return strings.TrimSpace(string(b)), err
+})
+```
+
+`sbbox.StaticToken(token)` works for one short job: its key cannot be renewed, and once it has
+expired calls fail with `*OIDCError`. The rule's subjects must equal the token's `sub` exactly.
+A refused token is an `*AuthenticationError` that says what to check; a token that cannot be
+obtained, or a key that expired and cannot be renewed, is an `*OIDCError` (`sbbox.IsOIDC`).
+`sbbox.GitHubActionsToken(ctx, audience)` returns the job's token itself, and
+`sbbox.ExchangeOIDCToken(ctx, token)` does a single exchange and returns the
+`*sbbox.ExchangedKey` (`APIKey`, `KeyID`, `ExpiresIn`, `Scopes`, `Rule`) — printing it never
+shows the key.
 
 ## What you can do
 
@@ -159,8 +215,9 @@ case sbbox.IsTransport(err):           // any other network failure (also true f
 | — | `*ResultUnknownError` — the connection broke after an `Exec` / `ExecStream` / `RunCode` request was sent: the command may have run. Also a `*TransportError`; these calls are never retried for you |
 | — | `*PoolTimeoutError` — no free connection within the pool timeout; nothing was sent. Also a `*TransportError` (`errors.Is(err, sbbox.ErrPoolTimeout)`) |
 | — | `*IncompleteWriteError` — a file write stored a different number of bytes than were sent (`Expected`, `Written`) |
+| — | `*OIDCError` — keyless access: the OIDC token could not be obtained, or its key expired and cannot be renewed (`sbbox.IsOIDC`) |
 
-API keys never appear in error messages.
+API keys and OIDC tokens never appear in error messages.
 
 ## Running many sandboxes from one process
 

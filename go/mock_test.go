@@ -68,6 +68,11 @@ func newMock(t *testing.T) *mockServer {
 		m.mu.Lock()
 		m.reqs = append(m.reqs, recordedReq{r.Method, r.URL.Path, r.URL.RawQuery, body, r.Header.Clone(), r.ContentLength, r.TransferEncoding})
 		m.mu.Unlock()
+		if r.URL.Path == "/api/oidc/exchange" {
+			// Keyless access: any token buys the test key.
+			writeJSON(w, 201, map[string]any{"status": "ok", "data": map[string]any{"api_key": testKey, "key_id": "k1", "expires_in": 3600, "scopes": []string{"gsk:sb-box"}, "rule": "ci"}})
+			return
+		}
 		if r.Header.Get("X-Api-Key") != testKey && !strings.HasSuffix(r.URL.Path, "/ws/pty") {
 			writeJSON(w, 401, map[string]any{"detail": "Invalid API key"})
 			return
