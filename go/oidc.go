@@ -201,13 +201,13 @@ func (c *Client) exchange(ctx context.Context, exchangeURL, token string) (*Exch
 // exchangeError is the typed error of a refused exchange, with what to check
 // added to the two answers that say nothing themselves.
 func exchangeError(resp *http.Response, body []byte, token string) error {
-	err := parseError(resp, body)
+	// The exchange does not echo the token; make sure of it all the same, in
+	// everything the error carries.
+	err := parseError(resp, body, tokenSecret(token))
 	e := unwrap(err)
 	if e == nil {
 		return err
 	}
-	// The exchange does not echo the token; make sure of it all the same.
-	e.Message = strings.ReplaceAll(e.Message, token, "[token]")
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		e.Message += " (the OIDC token was refused: check the trust rule's issuer and subjects against the token, and that the token's audience is the rule's)"
@@ -353,7 +353,7 @@ func (a *oidcAuth) renew(ctx context.Context) (string, error) {
 		if IsOIDC(err) || IsTransport(err) || unwrap(err) != nil {
 			return "", err
 		}
-		return "", &OIDCError{Message: "the token source failed: " + err.Error(), Err: err}
+		return "", &OIDCError{Message: "the token source failed: " + Redact(err.Error()), Err: err}
 	}
 	if strings.TrimSpace(token) == "" {
 		return "", &OIDCError{Message: "the token source returned no token"}

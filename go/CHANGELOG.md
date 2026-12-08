@@ -1,5 +1,109 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+What a server-side integrator — a service that calls the API on behalf of its users — still
+needed to use the SDK for every call
+([#10](https://github.com/genspark-ai/sb-box-sdk/issues/10)). Additive: existing calls keep
+compiling and send the same requests; the changes a 0.2 caller can observe are under "Fixed".
+
+### Handles by id
+- `client.Sandboxes.Ref(id) *Sandbox`: the handle `Get` returns, without the request (no
+  context, no error). Its record is empty (`State` is `""`, `PortURL(port)` returns `""`) until
+  `Refresh` or a lifecycle call whose answer is the record fills it in; the whole per-sandbox
+  surface works on it at once. The id is not checked: an unknown or killed sandbox is a
+  `*NotFoundError` on the first call. An empty id is refused client-side — every call on such a
+  handle fails before anything is sent.
+- `sb.Commands.Attach(execID, pid)` and `sb.Pty.Attach(execID, pid)` are the handles by exec id
+  (the `ref` of the other SDKs; `pid` 0 = not known). They send nothing; an empty exec id is
+  refused on first use.
+- `BackgroundCommand.Kill` on a handle whose pid is not known lists the commands once, keeps
+  the pid on the handle, then signals; no matching row is a `*NotFoundError` made by the SDK
+  and no signal is sent.
+
+### Budgets
+- `opts ...CallOption` on `Create`, `Freeze`, `SetTimeout`, `GrowDisk`, `Migrate`, `Grant`,
+  `Exec`, `ExecStream`, `RunCode`, `Commands.Start`, `Pty.Open`, `Templates.Build` and
+  `Templates.Grant` — next to `Resume`, `Rollback`, `Clone`, `Reset`, which had it — on the
+  handle and on `client.Sandboxes` by id alike.
+- `WithRequestTimeout(d)` on all of them, in place of the call's default (120 s for
+  the lifecycle calls, `Commands.Start`, `Pty.Open` and `Templates.Build`; the command
+  `Timeout` + 30 s for `Exec` / `ExecStream` / `RunCode`; the client's `WithTimeout` for
+  `SetTimeout` and `Grant`). It wins over
+  `CreateOptions.RequestTimeout` / `MigrateOptions.RequestTimeout`, which stay.
+- `WithWaitOnBusy(false)` on `Clone` / `Reset` / `Migrate`: the first `503` comes back at once
+  as a `*ServerError` with `RetryAfter`, after exactly one request.
+- `WithConnectTimeout(d)` (client option, default 10 s, `DefaultConnectTimeout`).
+
+### Pass-through
+- `WithExtraBody(map[string]any)` and `WithExtraQuery(map[string]any)` on every call listed
+  above. Top-level keys are merged into the JSON body and your key wins over the SDK's; a nil
+  body value is sent as `null`, a nil query value leaves the parameter out; a call without a
+  body (`Freeze`, `Reset`) still sends none when there is nothing to add.
+- `WithLifetime(seconds float64)` on `SetTimeout`, `Resume`, `Rollback` and `Create`: a lifetime
+  with a fraction, sent as given (`1.5` → `1.5`, `300` → `300`, `0` → `0`) in place of the `int`
+  argument. NaN and infinities are refused before anything is sent.
+- `Sandboxes.ListPage(ctx, states, opts...)`, `Templates.ListPage(ctx, opts...)` and
+  `Sandboxes.MetricsPage` / `Sandbox.MetricsPage` return a `*Page[T]{Items, HasMore, Raw}`: the
+  rows with the answer's `hasMore` and the answer as received. `List` and `Metrics` are
+  unchanged; `WithExtraQuery` for a listing goes on `ListPage`.
+- `APIError.Header` (`http.Header`) and `APIError.Body` (the body text): every error returned
+  for an HTTP response carries it — plain calls, SSE and file streams, the WebSocket handshake,
+  the keyless exchange. Empty for errors that are not a response. Both are redacted like every
+  other field of the error (see "Fixed"); a response that echoes no credential is carried byte
+  for byte.
+- `ResultOptions.FromStart`: `Result` from the first event (`from_seq=0`); the zero value of
+  `FromSeq` still means "no position".
+
+### Fixed
+- **Redaction covers everything an error exposes**, not only `Error()`. In 0.2 the string
+  form was redacted but the fields were raw: `APIError.Message`, `Detail`, `Fields` (and so
+  `Recovery()`, `Plan()`, `Upgrade()`, `Region()`), `Code` and `RequestID` held the response
+  as received — as did `%#v` of an `*APIError` — and so did `TemplateBuildError.BuildError`
+  and the `Message` of an `*OIDCError` made from a failing token source. They are now redacted
+  when the error is built, with the new `Header` values and `Body`: an API key (`gsk-…`) reads
+  `gsk-REDACTED`; any other credential the request carried — an API key that is not of that
+  form, the OIDC token of a keyless exchange — reads `[redacted]` wherever it appears, when
+  it is 8 characters or longer (0.2 replaced the token in `Message` only, by `[token]`).
+  `Detail` stays valid JSON. The message of a failure reported inside a command stream is
+  redacted the same way.
+- **Redirects are not followed.** The SDK's own HTTP clients used to follow a `3xx` (taking
+  the `X-Api-Key` header to wherever it pointed) and return whatever was there as the result.
+  A `3xx` is now returned as a plain `*APIError` (`Status`, `Header.Get("Location")`), and is
+  never retried. A client passed with `WithHTTPClient` keeps its own redirect policy.
+- **The connect timeout is 10 s** (`WithConnectTimeout`) on the SDK's own transports — the TCP
+  dial, and the TLS handshake after it — instead of the standard library's 30 s dial, and no
+  longer depends on anything else; the WebSocket terminal, which had no dial timeout, has it
+  too. A call's budget or context deadline shorter than it still ends the call first.
+- **`Commands.Start` and `Pty.Open` have a 120 s request budget** by default (it was the
+  client's `WithTimeout`, 60 s): a start that first resumes a frozen sandbox can take longer
+  than a short call. `WithRequestTimeout` replaces it; a shorter context deadline still ends
+  the call first.
+- **`WithRetries(0)` repeats nothing**: it also turns off the `503` + `Retry-After` wait of
+  `Clone` / `Reset` / `Migrate`, which with a context deadline used to wait until that deadline.
+- **`ConnectFrom(ctx, 0)` sends `from_seq=0`** (from the first event); it used to send no
+  position, like `Connect`, which still sends none. A negative value sends none.
+- **`Files.Download` to a path** writes to a temporary file beside it (`<dest>.<random>.part`)
+  and renames it when the whole file has arrived: a failed download no longer leaves an empty
+  or partial file, and no longer truncates a file that was already there. The destination is
+  now replaced rather than rewritten in place (a symbolic link is still written through, and
+  a replaced file keeps its permission bits).
+- **`BackgroundCommand.Kill`** on a handle with `PID` 0 looks the pid up instead of sending
+  pid 0.
+- **`Freeze` and an answer that is not the record.** "Already frozen" is followed by one read
+  of the record (by id and on the handle), and a `202` without `wait` updates the handle's
+  `State` only: both used to replace the handle's record with an id and a state.
+- **An empty id is refused before anything is sent** (`Get(ctx, "")`, `Kill(ctx, "")`, an empty
+  user id of a grant, …); it used to build a request for another route.
+
+### Behaviour to be aware of
+- The methods listed under "Budgets" gained a variadic `...CallOption` parameter, and
+  `SetTimeout` / `Grant` as well. Calls compile unchanged; code that stores these methods in a
+  typed func value, or matches them with its own interface, needs the new signature.
+- `BackgroundCommand.Connect` on a stream that does not exist was already a `*NotFoundError`
+  in Go (the other SDKs fixed it in 0.3), and lifetimes were never truncated: the `int`
+  arguments stay, `WithLifetime` adds fractions.
+
 ## 0.2.0 — 2026-12-08
 
 For services that drive many sandboxes from one process, plus guide parity

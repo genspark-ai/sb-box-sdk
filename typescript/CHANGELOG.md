@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+Additive, except for the list under "Fixed": a caller that uses none of the new options sends
+the same requests and gets the same results as with 0.2.
+
+### Added
+- **Handles by id, no request.** `sbbox.sandboxes.ref(id)` returns a `Sandbox` synchronously
+  (not a promise) without sending anything: `id` is set, `state` is `'unknown'` and every other
+  record field is `undefined` until `refresh()` or a lifecycle call that answers the record.
+  The whole per-sandbox surface works on it at once. `sandbox.commands.ref(execId, pid?)` and
+  `sandbox.pty.ref(execId, pid?)` do the same for a running command / terminal (`pid` is `0`
+  when not given). `BackgroundCommand.kill()` on a handle without a pid reads the command list
+  once, keeps the pid, then kills; a command that is not listed is a `NotFoundError` and no kill
+  is sent.
+- **`requestTimeout` on every call that has a budget of its own**: `create`, `freeze`,
+  `resume`, `rollback`, `clone`, `reset`, `migrate`, `growDisk` (handle methods and the
+  `sbbox.sandboxes.<call>(id, …)` forms), `exec`, `execStream`, `runCode`, `commands.start`,
+  `pty.open`, `templates.build`. It replaces the default (120 s; the command timeout + 30 s for
+  `exec` / `execStream` / `runCode`) and is never sent to the server.
+- The by-id forms on `sbbox.sandboxes` take every option of the handle method of the same name.
+- **`waitOnBusy: false`** on `clone`, `reset`, `migrate`: the first `503` is thrown at once as
+  `ServerError` with `retryAfter`, after exactly one request.
+- **`extraBody` / `extraQuery`** on `create`, `freeze`, `resume`, `rollback`, `clone`, `reset`,
+  `migrate`, `growDisk`, `setTimeout`, `exec`, `execStream`, `runCode`, `commands.start`,
+  `pty.open`, `templates.build` and `grant` (sandboxes and templates); `extraQuery` on
+  `sandboxes.list(state, { extraQuery })` and `templates.list({ extraQuery })`. A shallow merge
+  in which your keys win; a call that sends no body still sends none when `extraBody` is absent
+  or empty; query values are sent as text (`true` / `false` for booleans) and `null` /
+  `undefined` leaves the parameter out.
+- **List results keep their envelope.** `sandboxes.list()` and `templates.list()` return the
+  same array as before, which now also has `hasMore` (`false` when the answer has none) and
+  `raw` (the decoded answer as received) as non-enumerable properties; `metrics()` has `raw`.
+  Typed as `ListResult<T>` (`T[] & { hasMore, raw }`); `length`, indexing, iteration,
+  `JSON.stringify` and equality with a plain array are unchanged.
+- **Errors carry the answer.** `SbBoxError.headers` (a `Headers`: lookups ignore case) and
+  `SbBoxError.body` (the response body as text) on every error raised for an HTTP response —
+  plain calls, SSE streams, file streams, the keyless exchange. Errors not raised for a
+  response have `status` 0, empty `headers` and `body` `''`. Both fields are redacted like the
+  rest of the error (see "Fixed"): `body` is the response exactly as received unless it echoes
+  a credential. `errorFromResponse` takes the body text and a list of credentials to redact
+  as optional fourth and fifth arguments.
+- `redact(text, secrets?)` takes extra credentials to replace with `[redacted]` (each looked
+  for as a literal, when it is 8 characters or longer);
+  `redactDeep(value, secrets?)` does the same for every string inside parsed JSON.
+- New exported types: `ListResult`, `ListOptions`, `PassThroughOptions`, `ExtraBody`,
+  `ExtraQuery`, `WaitOnBusyOption`, `FreezeOptions`, `ResumeOptions`, `RollbackOptions`,
+  `CloneOptions`, `ResetOptions`, `GrowDiskOptions`, `PtyOpenOptions`.
+
+### Fixed (behaviour a 0.2 caller can observe)
+- **Redirects are not followed.** Requests are sent with `redirect: 'manual'` (also to a `fetch`
+  you supply, and for the keyless exchange), so the API key never travels to another origin. A
+  `3xx` is thrown as the base `SbBoxError` (`status` is the `3xx`, `headers` has `Location`) and
+  is never retried. 0.2 followed redirects.
+- **Redaction covers everything an error exposes**, not only `message`. In 0.2 only the
+  message was redacted, and only for `gsk-…` tokens. These were carried as received and are
+  redacted now, when the error is built:
+  - `detail` — every string inside the parsed body, at any depth (object values and array
+    items; keys are left alone), and the text itself when the body was not JSON;
+  - `code` and `requestId`;
+  - `cause` of an `SbBoxConnectionError` / `ResultUnknownError` — when the runtime's error (or
+    its own cause) has a credential in its message or stack, the cause is a copy with the same
+    `name` and `code` and redacted text; otherwise it is the runtime's error itself, as before;
+  - `TemplateBuildError.buildError`;
+  - the errors made from an SSE `error` event (`exec` with callbacks): `detail.error`;
+  - the keyless exchange: the OIDC token that was sent is replaced in `detail` and `code` too
+    (0.2 removed it from the message only);
+  - any other credential the request itself carried — an API key not of the `gsk-` form
+    (given to the client or obtained by a keyless exchange), the OIDC token of an exchange — is
+    replaced by `[redacted]`, in all of the above and in `message`. It is looked for as a
+    literal, and only when it is 8 characters or longer. A `gsk-…` token reads `gsk-REDACTED`.
+
+  So `util.inspect(err)`, `JSON.stringify(err)` and `err.stack` show no credential. A response
+  that echoes none is unchanged: `detail` is the same parsed value, byte for byte.
+- **`freeze` on a sandbox that is already frozen** reads the record: the "already frozen" answer
+  is not the record, so the SDK sends one `GET /sandboxes/{id}` and fills the handle from it
+  (handle and by-id forms, fetched and `ref` handles alike). 0.2 only set `state`. A `202`
+  without `wait` still only sets the state it was told (no GET).
+- **`connect()` on a command stream that does not exist** (`404`) throws `NotFoundError` on the
+  first iteration instead of yielding nothing. `result()` is unchanged: a missing stream is left
+  to `wait()`, which reports the exit code or the `NotFoundError`.
+- **`connect({ fromSeq: 0 })` sends `?from_seq=0`** (from the first event). Only an omitted
+  `fromSeq` sends no position; 0.2 dropped the `0`.
+- **`files.download(path, '<local path>')`** writes to `<dest>.<random>.part` in the
+  destination's directory and renames it onto the destination when the whole file has arrived.
+  On any failure the temporary file is removed: no empty or partial file is left, and a file
+  that was already at the destination keeps its content (0.2 truncated it first). A stream you
+  pass in is written as the bytes arrive, as before.
+- **`retries: 0` also turns off the `503` + `Retry-After` wait** of `clone` / `reset` /
+  `migrate`: every call sends exactly one request. The polling you ask for
+  (`freeze({ wait: true })`, `templates.waitReady`) and the keyless re-exchange after a `401`
+  are not retries and are unaffected.
+- **Lifetimes** (`setTimeout(seconds)`, `timeout` of `create` / `resume` / `rollback`) are sent
+  as given, fractions included (as before); `NaN` and infinities are now refused with a
+  `RangeError` instead of being sent as `null`.
+- `sandboxes.ref('')` and the by-id forms refuse an empty id with a `TypeError` instead of
+  sending a request to a wrong URL.
+- `sandboxes.list()` returns the rows when the server answers a bare array (0.2 returned `[]`).
+- There is no connect-timeout setting in this SDK: `fetch` has no separate connect phase, so a
+  call's budget is the only bound (and a `fetch` you supply owns its own).
+
 ## 0.2.0 — 2026-12-08
 
 For services that drive many sandboxes from one process, plus guide parity

@@ -2,8 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TypeVar
+
+T = TypeVar("T")
+
+
+class ListResult(List[T]):
+    """What a listing call returns: the rows, as the ``list`` they have always been, plus the
+    answer's envelope.
+
+    It *is* a ``list`` (indexing, iteration, ``len``, ``==`` with a plain list, ``isinstance``),
+    so code written for the bare list keeps working. ``has_more`` is the server's ``hasMore``
+    (``False`` when the answer carries none); ``raw`` is the decoded answer exactly as received
+    — the whole object for an enveloped listing, the array for a bare one. Slices and copies made
+    with ``list(...)`` are plain lists.
+    """
+
+    has_more: bool
+    raw: Any
+
+    def __init__(self, items: Iterable[T] = (), *, has_more: bool = False, raw: Any = None) -> None:
+        super().__init__(items)
+        self.has_more = has_more
+        self.raw = raw
 
 
 def _get(d: Dict[str, Any], *names: str, default: Any = None) -> Any:

@@ -38,6 +38,42 @@ type mockServer struct {
 	shortWrite *int
 	// block holds "block" execs and GET /sandboxes/sbx-block until closed.
 	block chan struct{}
+	// routes, keyed "METHOD /path", answer in place of the built-in routes.
+	routes map[string]func(w http.ResponseWriter, r *http.Request, body []byte)
+	// busy makes clone / reset / migrate of sbx-1 answer 503 + Retry-After: 7
+	// every time.
+	busy bool
+	// elsewhere is where /sandboxes/sbx-moved… redirects to.
+	elsewhere string
+}
+
+// on installs (or, with a nil handler, removes) an answer for "METHOD /path".
+func (m *mockServer) on(key string, h func(w http.ResponseWriter, r *http.Request, body []byte)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h == nil {
+		delete(m.routes, key)
+		return
+	}
+	m.routes[key] = h
+}
+
+// reset forgets the recorded requests.
+func (m *mockServer) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reqs = nil
+}
+
+// wire lists the recorded requests as "METHOD /path".
+func (m *mockServer) wire() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.reqs))
+	for _, r := range m.reqs {
+		out = append(out, r.Method+" "+r.Path)
+	}
+	return out
 }
 
 type recordedReq struct {
@@ -61,7 +97,8 @@ func sandboxJSON(id, state string) map[string]any {
 }
 
 func newMock(t *testing.T) *mockServer {
-	m := &mockServer{t: t, files: map[string][]byte{}, freeze: 2, clone: 2, build: 2, fail: 1, migrate: 1, block: make(chan struct{})}
+	m := &mockServer{t: t, files: map[string][]byte{}, freeze: 2, clone: 2, build: 2, fail: 1, migrate: 1, block: make(chan struct{}),
+		routes: map[string]func(http.ResponseWriter, *http.Request, []byte){}, elsewhere: "https://elsewhere.test"}
 	mux := http.NewServeMux()
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -110,7 +147,24 @@ func (m *mockServer) route(w http.ResponseWriter, r *http.Request, body []byte) 
 	p := r.URL.Path
 	var in map[string]any
 	_ = json.Unmarshal(body, &in)
+	m.mu.Lock()
+	custom, busy, elsewhere := m.routes[r.Method+" "+p], m.busy, m.elsewhere
+	m.mu.Unlock()
 	switch {
+	case custom != nil:
+		custom(w, r, body)
+	case strings.HasPrefix(p, "/sandboxes/sbx-gone"):
+		// A killed (or unknown) sandbox: 404 on every route.
+		w.Header().Set("X-Request-Id", "req-404")
+		writeJSON(w, 404, map[string]any{"detail": "sandbox not found"})
+	case strings.HasPrefix(p, "/sandboxes/sbx-moved"):
+		w.Header().Set("Location", elsewhere+p)
+		w.Header().Set("X-Request-Id", "req-307")
+		w.WriteHeader(307)
+	case busy && (p == "/sandboxes/sbx-1/clone" || p == "/sandboxes/sbx-1/reset" || p == "/sandboxes/sbx-1/migrate"):
+		w.Header().Set("Retry-After", "7")
+		w.Header().Set("X-Request-Id", "req-busy")
+		writeJSON(w, 503, map[string]any{"detail": "busy"})
 	case p == "/regions":
 		m.mu.Lock()
 		f := m.fail

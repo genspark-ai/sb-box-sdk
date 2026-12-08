@@ -14,12 +14,85 @@ import (
 var keyPattern = regexp.MustCompile(`gsk-[A-Za-z0-9._-]+`)
 
 // Redact replaces any API key that may appear in s.
-func Redact(s string) string { return keyPattern.ReplaceAllString(s, "gsk-REDACTED") }
+func Redact(s string) string { return keyPattern.ReplaceAllString(s, keyMask) }
+
+// secret is a credential the client itself sent — its API key, the OIDC token
+// of a keyless exchange — and what stands for it in an error.
+type secret struct{ value, mask string }
+
+const (
+	// keyMask stands for an API key of the "gsk-…" form; otherMask for any
+	// other credential a request carried (an API key in another form, the
+	// OIDC token of a keyless exchange).
+	keyMask   = "gsk-REDACTED"
+	otherMask = "[redacted]"
+	// minSecretLength: a shorter credential is not looked for as a literal —
+	// it would rewrite ordinary text.
+	minSecretLength = 8
+)
+
+// apiKeySecret is the API key a request carried: one of the "gsk-…" form
+// reads gsk-REDACTED (the pattern catches it anyway), one in any other form
+// reads [redacted].
+func apiKeySecret(key string) secret {
+	if key != "" && keyPattern.FindString(key) == key {
+		return secret{key, keyMask}
+	}
+	return secret{key, otherMask}
+}
+
+// tokenSecret is the OIDC token a keyless exchange carried.
+func tokenSecret(token string) secret { return secret{token, otherMask} }
+
+// redactText is Redact, with the credentials the request carried replaced as
+// well, wherever they appear (a key need not look like "gsk-…"); one shorter
+// than minSecretLength is not looked for. Text without a credential comes
+// back unchanged.
+func redactText(s string, secrets []secret) string {
+	for _, sec := range secrets {
+		if len(sec.value) >= minSecretLength {
+			s = strings.ReplaceAll(s, sec.value, sec.mask)
+		}
+	}
+	return Redact(s)
+}
+
+// redactValue redacts the strings anywhere inside a decoded JSON value: map
+// values and slice items, recursively. Keys are left alone.
+func redactValue(v any, secrets []secret) any {
+	switch t := v.(type) {
+	case string:
+		return redactText(t, secrets)
+	case map[string]any:
+		for k, item := range t {
+			t[k] = redactValue(item, secrets)
+		}
+	case []any:
+		for i, item := range t {
+			t[i] = redactValue(item, secrets)
+		}
+	}
+	return v
+}
+
+// redactHeader is a copy of h with every value redacted.
+func redactHeader(h http.Header, secrets []secret) http.Header {
+	out := make(http.Header, len(h))
+	for k, vals := range h {
+		cp := make([]string, len(vals))
+		for i, v := range vals {
+			cp[i] = redactText(v, secrets)
+		}
+		out[k] = cp
+	}
+	return out
+}
 
 // APIError is the base error for every non-2xx response (and, with Status 0,
 // for a failure a command stream reports in an "error" event). Typed errors
 // (*LimitError, *PlanRequiredError, …) embed it; use errors.As or the Is*
-// helpers to classify.
+// helpers to classify. A 3xx (the SDK does not follow redirects) and a 4xx
+// without a type of its own are a plain *APIError.
 type APIError struct {
 	Status     int
 	Code       string
@@ -27,6 +100,21 @@ type APIError struct {
 	Detail     json.RawMessage
 	RetryAfter time.Duration
 	RequestID  string
+	// Header is the header of the response the error was returned for (Get
+	// ignores case), and Body its body as text — JSON or not, "" when there
+	// was none; at most the first 1 MiB is kept. Both are empty for an error
+	// that is not an HTTP response (an "error" event of a stream, a check
+	// made by the SDK). Neither is part of Error().
+	//
+	// Everything an error carries of the response — Message, Detail, Body,
+	// the values of Header, Fields, Code, RequestID — is redacted when the
+	// error is built: an API key ("gsk-…") reads "gsk-REDACTED", and any
+	// other credential the request carried (an API key in another form, the
+	// OIDC token of a keyless exchange) reads "[redacted]" wherever the
+	// response echoes it — looked for only when it is 8 characters or
+	// longer. A response that echoes no credential is carried byte for byte.
+	Header http.Header
+	Body   string
 	// Fields carries any extra keys of a structured detail / error body
 	// (plan, limit, current, requested, balance, upgrade, region, reason,
 	// recovery, stage, killed, suggestion, sandbox_id, state, errors …).
@@ -203,9 +291,17 @@ func Status(err error) int {
 	return 0
 }
 
-// parseError builds the typed error for a non-2xx response.
-func parseError(resp *http.Response, body []byte) error {
-	base := &APIError{Status: resp.StatusCode, Detail: json.RawMessage(body), RequestID: resp.Header.Get("x-request-id"), Fields: map[string]any{}}
+// parseError builds the typed error for a non-2xx response. Whatever it keeps
+// of the response is redacted first: API keys, and the credentials the client
+// sent with the request (secrets).
+func parseError(resp *http.Response, body []byte, secrets ...secret) error {
+	// The text is redacted before it is parsed, so Body, Detail and what is
+	// decoded from them agree; a key cannot hold a character JSON escapes, so
+	// the text stays the JSON it was.
+	body = []byte(redactText(string(body), secrets))
+	header := redactHeader(resp.Header, secrets)
+	base := &APIError{Status: resp.StatusCode, Detail: json.RawMessage(body), RequestID: header.Get("x-request-id"), Fields: map[string]any{},
+		Header: header, Body: string(body)}
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil {
 			base.RetryAfter = time.Duration(secs) * time.Second
@@ -213,6 +309,8 @@ func parseError(resp *http.Response, body []byte) error {
 	}
 	var top map[string]any
 	if json.Unmarshal(body, &top) == nil && top != nil {
+		// A credential written with JSON escapes shows only once decoded.
+		redactValue(top, secrets)
 		switch d := top["detail"].(type) {
 		case string:
 			base.Message = d
@@ -300,6 +398,7 @@ func classify(e *APIError) error {
 	if e.Status >= 500 {
 		return &ServerError{e}
 	}
+	// Any other 4xx, and a 3xx: the general API error.
 	return e
 }
 

@@ -31,7 +31,10 @@ type wsConn struct {
 	wmu  sync.Mutex
 }
 
-func wsDial(ctx context.Context, rawURL string, hdr http.Header, hc *http.Client) (*wsConn, error) {
+// wsDial opens the WebSocket. Connecting (the dial, then the TLS handshake)
+// is bounded by the client's connect timeout, as on every other call.
+func wsDial(ctx context.Context, rawURL string, hdr http.Header, c *Client) (*wsConn, error) {
+	hc := c.long
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -45,8 +48,7 @@ func wsDial(ctx context.Context, rawURL string, hdr http.Header, hc *http.Client
 			host += ":80"
 		}
 	}
-	d := &net.Dialer{}
-	conn, err := d.DialContext(ctx, "tcp", host)
+	conn, err := c.dialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, &TransportError{Err: err}
 	}
@@ -61,7 +63,13 @@ func wsDial(ctx context.Context, rawURL string, hdr http.Header, hc *http.Client
 			cfg.ServerName = u.Hostname()
 		}
 		tc := tls.Client(conn, cfg)
-		if err := tc.HandshakeContext(ctx); err != nil {
+		hctx, cancel := ctx, context.CancelFunc(func() {})
+		if c.connectTimeout > 0 {
+			hctx, cancel = context.WithTimeout(ctx, c.connectTimeout)
+		}
+		err := tc.HandshakeContext(hctx)
+		cancel()
+		if err != nil {
 			conn.Close()
 			return nil, &TransportError{Err: err}
 		}
@@ -99,7 +107,7 @@ func wsDial(ctx context.Context, rawURL string, hdr http.Header, hc *http.Client
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		conn.Close()
-		return nil, parseError(resp, body)
+		return nil, parseError(resp, body, apiKeySecret(hdr.Get("X-Api-Key")))
 	}
 	expect := wsAccept(key)
 	if resp.Header.Get("Sec-WebSocket-Accept") != expect {

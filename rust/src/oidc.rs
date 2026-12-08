@@ -24,13 +24,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use reqwest::header::{AUTHORIZATION, RETRY_AFTER, USER_AGENT as USER_AGENT_HEADER};
+use reqwest::header::{AUTHORIZATION, USER_AGENT as USER_AGENT_HEADER};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::client::resolve_base_url;
-use crate::error::{redact, Error, Result};
+use crate::error::{redact, Error, Result, Secrets};
 use crate::transport::USER_AGENT;
 
 /// Where tokens are exchanged, on the API's origin.
@@ -228,17 +228,6 @@ pub fn exchange_url(base_url: &str) -> Result<String> {
     ))
 }
 
-fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
-    resp.headers()
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .and_then(|s| Duration::try_from_secs_f64(s).ok())
-}
-
 /// One exchange of `token` at `url`.
 async fn exchange_at(
     http: &reqwest::Client,
@@ -264,19 +253,15 @@ async fn exchange_at(
     if status == 200 || status == 201 {
         return ExchangedKey::from_response(&resp.bytes().await.map_err(transport)?);
     }
-    let retry_after = retry_after(&resp);
-    let request_id = resp
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    // The token must not come back in an error, whatever the server echoes.
-    let text = resp
-        .text()
-        .await
-        .unwrap_or_default()
-        .replace(token, "<token>");
-    let err = Error::from_response(status, &text, retry_after, request_id);
+    let headers = resp.headers().clone();
+    // The token must not come back in an error, whatever the server echoes — in the body or
+    // in a header.
+    let text = resp.text().await.unwrap_or_default();
+    let secrets = Secrets {
+        key: None,
+        token: Some(token),
+    };
+    let err = Error::from_http(status, headers, &text, secrets);
     Err(match status {
         401 => err.with_hint(
             "the OIDC token was refused: check the trust rule's issuer and subjects against the \
@@ -299,12 +284,15 @@ pub async fn exchange_oidc_token(token: &str, base_url: Option<&str>) -> Result<
     if token.is_empty() {
         return Err(Error::Oidc("no OIDC token to exchange".into()));
     }
-    exchange_at(&plain_http()?, &url, token, USER_AGENT).await
+    // The token is sent to the API's origin and nowhere else: no redirect is followed.
+    let http = plain_http(reqwest::redirect::Policy::none())?;
+    exchange_at(&http, &url, token, USER_AGENT).await
 }
 
-fn plain_http() -> Result<reqwest::Client> {
+fn plain_http(redirect: reqwest::redirect::Policy) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(redirect)
         .build()
         .map_err(|e| Error::Config(format!("http client: {e}")))
 }
@@ -329,9 +317,12 @@ pub async fn github_actions_token(audience: &str) -> Result<String> {
     let url = url.trim();
     let sep = if url.contains('?') { '&' } else { '?' };
     let transport = |e: reqwest::Error| {
-        Error::Transport(format!("GitHub OIDC token request: {}", e.without_url()))
+        Error::Transport(redact(&format!(
+            "GitHub OIDC token request: {}",
+            e.without_url()
+        )))
     };
-    let resp = plain_http()?
+    let resp = plain_http(reqwest::redirect::Policy::default())?
         .get(format!("{url}{sep}audience={}", percent_encode(audience)))
         .header(AUTHORIZATION, format!("Bearer {}", request_token.trim()))
         .timeout(EXCHANGE_TIMEOUT)

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, List, Optional
 
-from ._client import _AsyncHTTP, _SyncHTTP, compact
+from ._client import _AsyncHTTP, _SyncHTTP, compact, merge_body, merge_query
 from .errors import TemplateBuildError, WaitTimeout
-from .types import Grant, Template, TemplateBuild
+from .types import Grant, ListResult, Template, TemplateBuild
+
+Extra = Optional[Mapping[str, Any]]
+_BUILD_TIMEOUT = 120.0
 
 
 def _build_body(
@@ -52,13 +55,24 @@ def _grant_body(perm: str, expires_at: Optional[str], reason: Optional[str]) -> 
     return compact({"perm": perm, "expires_at": expires_at, "reason": reason})
 
 
-def _templates_of(data: Any) -> List[Template]:
+def _templates_of(data: Any) -> ListResult[Template]:
     rows = data.get("templates", []) if isinstance(data, dict) else (data or [])
-    return [Template.from_dict(t) for t in rows]
+    more = bool(data.get("hasMore", False)) if isinstance(data, dict) else False
+    return ListResult((Template.from_dict(t) for t in rows), has_more=more, raw=data)
+
+
+def _build_timeout(request_timeout: Optional[float]) -> float:
+    return _BUILD_TIMEOUT if request_timeout is None else float(request_timeout)
 
 
 def _settled(tpl: Template) -> bool:
     return tpl.status in ("ready", "error")
+
+
+def _need_id(kind: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{kind} must be a non-empty string")
+    return value
 
 
 class Templates:
@@ -79,6 +93,9 @@ class Templates:
         region: Optional[str] = None,
         log_paths: Optional[Sequence[str]] = None,
         description: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> TemplateBuild:
         body = _build_body(
             name,
@@ -93,9 +110,18 @@ class Templates:
             log_paths,
             description,
         )
-        return TemplateBuild.from_dict(self._http.json("POST", "/templates/build", body=body, timeout=120))
+        return TemplateBuild.from_dict(
+            self._http.json(
+                "POST",
+                "/templates/build",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_build_timeout(request_timeout),
+            )
+        )
 
     def wait_ready(self, template_id: str, *, timeout: float = 600, interval: float = 5) -> Template:
+        template_id = _need_id("template_id", template_id)
         deadline = time.monotonic() + timeout
         while True:
             tpl = self.get(template_id)
@@ -107,16 +133,21 @@ class Templates:
                 raise WaitTimeout(f"template {template_id} still {tpl.status} after {timeout:g}s")
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
-    def list(self) -> List[Template]:
-        return _templates_of(self._http.json("GET", "/templates", retry=True))
+    def list(self, *, extra_query: Extra = None) -> ListResult[Template]:
+        """The account's templates: a list that also carries ``.has_more`` and ``.raw``."""
+        return _templates_of(
+            self._http.json("GET", "/templates", params=merge_query(None, extra_query), retry=True)
+        )
 
     def shared(self) -> List[Template]:
         return _templates_of(self._http.json("GET", "/templates/shared", retry=True))
 
     def get(self, template_id: str) -> Template:
+        template_id = _need_id("template_id", template_id)
         return Template.from_dict(self._http.json("GET", f"/templates/{template_id}", retry=True))
 
     def delete(self, template_id: str) -> None:
+        template_id = _need_id("template_id", template_id)
         self._http.json("DELETE", f"/templates/{template_id}")
 
     def grant(
@@ -127,19 +158,29 @@ class Templates:
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
+        template_id = _need_id("template_id", template_id)
         body = _grant_body(perm, expires_at, reason)
         return Grant.from_dict(
-            self._http.json("PUT", f"/templates/{template_id}/grants/{user_id}", body=body)
+            self._http.json(
+                "PUT",
+                f"/templates/{template_id}/grants/{user_id}",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+            )
         )
 
     def grants(self, template_id: str) -> List[Grant]:
+        template_id = _need_id("template_id", template_id)
         return [
             Grant.from_dict(g)
             for g in (self._http.json("GET", f"/templates/{template_id}/grants", retry=True) or [])
         ]
 
     def revoke(self, template_id: str, user_id: str) -> None:
+        template_id = _need_id("template_id", template_id)
         self._http.json("DELETE", f"/templates/{template_id}/grants/{user_id}")
 
 
@@ -161,6 +202,9 @@ class AsyncTemplates:
         region: Optional[str] = None,
         log_paths: Optional[Sequence[str]] = None,
         description: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> TemplateBuild:
         body = _build_body(
             name,
@@ -176,10 +220,17 @@ class AsyncTemplates:
             description,
         )
         return TemplateBuild.from_dict(
-            await self._http.json("POST", "/templates/build", body=body, timeout=120)
+            await self._http.json(
+                "POST",
+                "/templates/build",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_build_timeout(request_timeout),
+            )
         )
 
     async def wait_ready(self, template_id: str, *, timeout: float = 600, interval: float = 5) -> Template:
+        template_id = _need_id("template_id", template_id)
         deadline = time.monotonic() + timeout
         while True:
             tpl = await self.get(template_id)
@@ -191,16 +242,21 @@ class AsyncTemplates:
                 raise WaitTimeout(f"template {template_id} still {tpl.status} after {timeout:g}s")
             await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
-    async def list(self) -> List[Template]:
-        return _templates_of(await self._http.json("GET", "/templates", retry=True))
+    async def list(self, *, extra_query: Extra = None) -> ListResult[Template]:
+        """The account's templates: a list that also carries ``.has_more`` and ``.raw``."""
+        return _templates_of(
+            await self._http.json("GET", "/templates", params=merge_query(None, extra_query), retry=True)
+        )
 
     async def shared(self) -> List[Template]:
         return _templates_of(await self._http.json("GET", "/templates/shared", retry=True))
 
     async def get(self, template_id: str) -> Template:
+        template_id = _need_id("template_id", template_id)
         return Template.from_dict(await self._http.json("GET", f"/templates/{template_id}", retry=True))
 
     async def delete(self, template_id: str) -> None:
+        template_id = _need_id("template_id", template_id)
         await self._http.json("DELETE", f"/templates/{template_id}")
 
     async def grant(
@@ -211,15 +267,25 @@ class AsyncTemplates:
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
+        template_id = _need_id("template_id", template_id)
         body = _grant_body(perm, expires_at, reason)
         return Grant.from_dict(
-            await self._http.json("PUT", f"/templates/{template_id}/grants/{user_id}", body=body)
+            await self._http.json(
+                "PUT",
+                f"/templates/{template_id}/grants/{user_id}",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+            )
         )
 
     async def grants(self, template_id: str) -> List[Grant]:
+        template_id = _need_id("template_id", template_id)
         rows = await self._http.json("GET", f"/templates/{template_id}/grants", retry=True)
         return [Grant.from_dict(g) for g in (rows or [])]
 
     async def revoke(self, template_id: str, user_id: str) -> None:
+        template_id = _need_id("template_id", template_id)
         await self._http.json("DELETE", f"/templates/{template_id}/grants/{user_id}")

@@ -1,15 +1,18 @@
 import { errorFromResponse, IncompleteWriteError, NotFoundError, ResultUnknownError, SbBoxError, WaitTimeoutError } from './errors.js'
-import { ensureStringMap, type Http } from './http.js'
+import { ensureStringMap, lifetime, listResult, needId, type Http } from './http.js'
 import { parseJsonData, parseSse } from './sse.js'
 import type {
-  CodeResult, CommandResult, ConnectOptions, ExecEvent, ExecOptions, FileEntry, Grant, GrantOptions, MetricPoint,
-  MigrateOptions, Migration, OutputHandlers, ProcessInfo, PtyEvent, PtyOptions, ReadStreamOptions,
-  RequestTimeoutOption, ResourceUpdate, RunCodeOptions, SandboxInfo, SandboxState, SandboxVersion,
-  StartCommandOptions, WaitOptions, WritableLike, WriteData, WriteManyOptions, WriteOptions,
+  CloneOptions, CodeResult, CommandResult, ConnectOptions, ExecEvent, ExecOptions, FileEntry, FreezeOptions, Grant,
+  GrantOptions, GrowDiskOptions, ListResult, MetricPoint, MigrateOptions, Migration, OutputHandlers, PassThroughOptions,
+  ProcessInfo, PtyEvent, PtyOpenOptions, PtyOptions, ReadStreamOptions, ResetOptions, ResourceUpdate, ResumeOptions,
+  RollbackOptions, RunCodeOptions, SandboxInfo, SandboxState, SandboxVersion, StartCommandOptions, WaitOptions,
+  WritableLike, WriteData, WriteManyOptions, WriteOptions,
 } from './types.js'
 
 /** Request budget (seconds) of the calls that start or restart a sandbox, unless `requestTimeout` says otherwise. */
 const BOOT_TIMEOUT = 120
+/** How much longer than the command's own timeout an `exec` / `runCode` request may take. */
+const EXEC_MARGIN = 30
 
 const DEFAULT_SHELL = ['/bin/sh', '-c']
 
@@ -67,10 +70,10 @@ async function* execEvents(res: Response): AsyncGenerator<ExecEvent> {
 }
 
 /** The error an `error` event of a streamed command stands for. */
-function streamFailure(ev: ExecEvent): SbBoxError {
+function streamFailure(ev: ExecEvent, secrets?: readonly (string | undefined)[]): SbBoxError {
   const detail = { error: ev.data || 'command failed', stage: ev.stage }
-  if (ev.stage === 'timeout') return errorFromResponse(408, detail, new Headers())
-  return new SbBoxError({ status: 0, message: detail.error, detail })
+  if (ev.stage === 'timeout') return errorFromResponse(408, detail, new Headers(), '', secrets)
+  return new SbBoxError({ status: 0, message: detail.error, detail, secrets })
 }
 
 const encoder = new TextEncoder()
@@ -145,14 +148,67 @@ function writeNode(dest: WritableLike, chunk: Uint8Array): Promise<void> | void 
   })
 }
 
-/** A background command started with `sandbox.commands.start()`. */
+/**
+ * Where `files.download` writes when given a path: a temporary file beside the destination
+ * (`<dest>.<random>.part`), moved onto it only when the whole file has arrived. A download that
+ * fails removes the temporary file and leaves the destination as it was (absent, or with its
+ * previous content).
+ */
+async function downloadToPath(dest: string, body: ReadableStream<Uint8Array> | null): Promise<number> {
+  let fs: typeof import('node:fs/promises')
+  let final: string
+  let tmp: string
+  let fh: import('node:fs/promises').FileHandle
+  try {
+    fs = await import('node:fs/promises')
+    const { randomBytes } = await import('node:crypto')
+    // Write through a symlink, as opening the path itself would.
+    final = await fs.realpath(dest).catch(() => dest)
+    tmp = `${final}.${randomBytes(6).toString('hex')}.part`
+    fh = await fs.open(tmp, 'wx')
+  } catch (e) {
+    await body?.cancel().catch(() => undefined)
+    throw e
+  }
+  let total = 0
+  try {
+    try {
+      for await (const chunk of bodyChunks(body)) {
+        for (let off = 0; off < chunk.length;) off += (await fh.write(chunk, off, chunk.length - off)).bytesWritten
+        total += chunk.length
+      }
+    } finally {
+      await fh.close()
+    }
+    // An existing destination keeps its permissions, as a rewrite in place would.
+    const mode = await fs.stat(final).then((st) => st.mode & 0o7777, () => undefined)
+    if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => undefined)
+    await fs.rename(tmp, final)
+  } catch (e) {
+    await fs.unlink(tmp).catch(() => undefined)
+    throw e
+  }
+  return total
+}
+
+/** A background command: started with `sandbox.commands.start()`, or addressed by its exec id with `sandbox.commands.ref()`. */
 export class BackgroundCommand {
+  private _pid: number
+
   constructor(
     private readonly http: Http,
     readonly sandboxId: string,
     readonly execId: string,
-    readonly pid: number,
-  ) {}
+    pid: number,
+  ) {
+    this._pid = pid
+  }
+
+  /**
+   * The process id; `0` when it is not known — a handle made by `commands.ref(execId)` without
+   * a pid, until `kill()` has looked it up.
+   */
+  get pid(): number { return this._pid }
 
   private out = ''
   private err = ''
@@ -185,17 +241,43 @@ export class BackgroundCommand {
    * server still holds it.
    */
   async result(opts: OutputHandlers & ConnectOptions = {}): Promise<CommandResult> {
-    for await (const ev of this.connect({ fromSeq: opts.fromSeq })) {
-      if (ev.kind === 'stdout') await opts.onStdout?.(ev.data ?? '')
-      else if (ev.kind === 'stderr') await opts.onStderr?.(ev.data ?? '')
+    const events = this.connect({ fromSeq: opts.fromSeq })
+    while (true) {
+      let next: IteratorResult<ExecEvent>
+      try {
+        next = await events.next()
+      } catch (e) {
+        // No stream to follow (any more); `wait` says whether the command is known at all.
+        if (e instanceof NotFoundError && e.status === 404) break
+        throw e
+      }
+      if (next.done) break
+      const ev = next.value
+      try {
+        if (ev.kind === 'stdout') await opts.onStdout?.(ev.data ?? '')
+        else if (ev.kind === 'stderr') await opts.onStderr?.(ev.data ?? '')
+      } catch (e) {
+        await events.return(undefined) // a failing callback closes the stream
+        throw e
+      }
     }
     return { stdout: this.out, stderr: this.err, exitCode: await this.wait() }
   }
 
+  /**
+   * Signal the command. The API kills by pid: a handle made by `commands.ref(execId)` without a
+   * pid first reads the sandbox's command list once, keeps the pid it finds on the handle, then
+   * kills. A command that is not in the list is a `NotFoundError`, and no kill is sent.
+   */
   async kill(signal = 9): Promise<void> {
-    await this.http.request(`/sandboxes/${encodeURIComponent(this.sandboxId)}/commands/kill`, {
-      method: 'POST', json: { pid: this.pid, signal },
-    })
+    const commands = `/sandboxes/${encodeURIComponent(this.sandboxId)}/commands`
+    if (!this._pid) {
+      const rows = await this.http.request<ProcessInfo[] | undefined>(commands, { retry: true })
+      const row = (Array.isArray(rows) ? rows : []).find((r) => r && r.execId === this.execId && r.pid)
+      if (!row) throw new NotFoundError({ status: 404, message: `command ${this.execId} is not running in sandbox ${this.sandboxId}` })
+      this._pid = row.pid
+    }
+    await this.http.request(`${commands}/kill`, { method: 'POST', json: { pid: this._pid, signal } })
   }
 
   /**
@@ -203,20 +285,16 @@ export class BackgroundCommand {
    * `stderr` events carrying `seq`, a `gap` event when the server had to drop unread output,
    * `error` on a server-side failure, and a final `done` event once the command has exited.
    * Detaching never kills the command. Pass `fromSeq` (the last `seq` you processed) to
-   * re-attach without replay. A command the server already reaped yields nothing (404) or an
-   * `error` event followed by `done`.
+   * re-attach without replay; `fromSeq: 0` is a position like any other: from the first event.
+   * A stream that does not exist (an unknown exec id, a killed sandbox) throws `NotFoundError`
+   * when it is opened — on the first iteration; a command the server already reaped may instead
+   * answer an `error` event followed by `done`.
    */
   async *connect(opts: ConnectOptions = {}): AsyncGenerator<ExecEvent> {
-    let res: Response
-    try {
-      res = await this.http.raw(this.p('/connect'), {
-        headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true,
-        query: opts.fromSeq ? { from_seq: opts.fromSeq } : undefined,
-      })
-    } catch (e) {
-      if (e instanceof NotFoundError) return
-      throw e
-    }
+    const res = await this.http.raw(this.p('/connect'), {
+      headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true,
+      query: opts.fromSeq !== undefined ? { from_seq: opts.fromSeq } : undefined,
+    })
     for await (const ev of execEvents(res)) {
       if (ev.kind === 'stdout') this.out += ev.data ?? ''
       else if (ev.kind === 'stderr') this.err += ev.data ?? ''
@@ -229,11 +307,23 @@ export class Commands {
   constructor(private readonly http: Http, private readonly sandboxId: string) {}
   private p(suffix: string) { return `/sandboxes/${encodeURIComponent(this.sandboxId)}/commands${suffix}` }
 
+  /** Start a command in the background. `requestTimeout` is how long the start request may take (default 120 s). */
   async start(command: string | string[], opts: StartCommandOptions = {}): Promise<BackgroundCommand> {
     const r = await this.http.request<{ execId: string; pid: number }>(this.p('/start'), {
-      method: 'POST', json: execBody(command, opts, false), timeout: 120,
+      method: 'POST', json: execBody(command, opts, false), timeout: opts.requestTimeout ?? BOOT_TIMEOUT,
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })
     return new BackgroundCommand(this.http, this.sandboxId, r.execId, r.pid)
+  }
+
+  /**
+   * A handle for a command that is already running, from its exec id. No request is made and
+   * nothing is checked: a wrong id shows as `NotFoundError` on first use. `input`, `close`,
+   * `wait`, `connect` and `result` need the exec id only; `kill` needs the pid — pass it when
+   * you have it, else `kill` looks it up. `stdout` / `stderr` start empty.
+   */
+  ref(execId: string, pid?: number): BackgroundCommand {
+    return new BackgroundCommand(this.http, this.sandboxId, needId('execId', execId), pid || 0)
   }
 
   async list(): Promise<ProcessInfo[]> {
@@ -322,29 +412,16 @@ export class Files {
 
   /**
    * Stream `path` into `dest` — a local file path (Node), a Node `Writable` or a web
-   * `WritableStream` — and return the byte count. A stream you pass in is left open.
+   * `WritableStream` — and return the byte count. With a path, the bytes go to a temporary file
+   * beside it (`<dest>.<random>.part`) that replaces the destination once the whole file has
+   * arrived; on any failure the temporary file is removed, so no empty or partial file is left
+   * and a file that was already there keeps its content. A stream you pass in is written as the
+   * bytes arrive, is left open, and is yours to discard on failure.
    */
   async download(path: string, dest: string | WritableLike | WritableStream<Uint8Array>, opts: ReadStreamOptions = {}): Promise<number> {
     const body = await this.open(path, opts)
     let total = 0
-    if (typeof dest === 'string') {
-      let fh: import('node:fs/promises').FileHandle
-      try {
-        fh = await (await import('node:fs/promises')).open(dest, 'w')
-      } catch (e) {
-        await body?.cancel().catch(() => undefined)
-        throw e
-      }
-      try {
-        for await (const chunk of bodyChunks(body)) {
-          for (let off = 0; off < chunk.length;) off += (await fh.write(chunk, off, chunk.length - off)).bytesWritten
-          total += chunk.length
-        }
-      } finally {
-        await fh.close()
-      }
-      return total
-    }
+    if (typeof dest === 'string') return downloadToPath(dest, body)
     if (typeof (dest as WritableStream<Uint8Array>).getWriter === 'function') {
       let writer: WritableStreamDefaultWriter<Uint8Array>
       try {
@@ -380,12 +457,13 @@ export class Files {
   }
 }
 
-/** An interactive terminal opened with `sandbox.pty.open()`. */
+/** An interactive terminal: opened with `sandbox.pty.open()`, or addressed by its exec id with `sandbox.pty.ref()`. */
 export class PtySession {
   constructor(
     private readonly http: Http,
     readonly sandboxId: string,
     readonly execId: string,
+    /** The process id; `0` when it is not known (a handle made by `pty.ref(execId)` without a pid). */
     readonly pid: number,
   ) {}
   private p(suffix: string) { return `/sandboxes/${encodeURIComponent(this.sandboxId)}/pty/${encodeURIComponent(this.execId)}${suffix}` }
@@ -443,7 +521,8 @@ interface WsLike {
 export class Pty {
   constructor(private readonly http: Http, private readonly sandboxId: string) {}
 
-  async open(opts: PtyOptions = {}): Promise<PtySession> {
+  /** Open a terminal. `requestTimeout` is how long the open request may take (default 120 s). */
+  async open(opts: PtyOpenOptions = {}): Promise<PtySession> {
     const json: Record<string, unknown> = {
       command: opts.command ?? ['/bin/bash'],
       rows: opts.rows ?? 24,
@@ -453,9 +532,19 @@ export class Pty {
     const env = ensureStringMap('envVars', opts.envVars)
     if (env) json.envVars = env
     const r = await this.http.request<{ execId: string; pid: number }>(
-      `/sandboxes/${encodeURIComponent(this.sandboxId)}/pty`, { method: 'POST', json, timeout: 120 },
+      `/sandboxes/${encodeURIComponent(this.sandboxId)}/pty`,
+      { method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, extraBody: opts.extraBody, extraQuery: opts.extraQuery },
     )
     return new PtySession(this.http, this.sandboxId, r.execId, r.pid)
+  }
+
+  /**
+   * A handle for a terminal that is already open, from its exec id. No request is made and
+   * nothing is checked: a wrong id shows as `NotFoundError` on first use. `input`, `resize`,
+   * `kill` and `connect` need the exec id only.
+   */
+  ref(execId: string, pid?: number): PtySession {
+    return new PtySession(this.http, this.sandboxId, needId('execId', execId), pid || 0)
   }
 
   /**
@@ -487,7 +576,7 @@ export class Pty {
 
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener('open', () => resolve())
-      ws.addEventListener('error', (ev) => reject(new SbBoxError({ status: 0, message: `pty websocket error: ${ev.message ?? 'connection failed'}` })))
+      ws.addEventListener('error', (ev) => reject(new SbBoxError({ status: 0, message: `pty websocket error: ${ev.message ?? 'connection failed'}`, secrets: [apiKey] })))
     })
     const start: Record<string, unknown> = {}
     if (opts.command) start.command = opts.command
@@ -538,7 +627,7 @@ export class Sandbox {
   /** Public URL of a port inside the sandbox. */
   portUrl(port: number): string {
     const tpl = this._info.portUrl
-    if (!tpl) throw new SbBoxError({ status: 0, message: `sandbox ${this.id} has no portUrl` })
+    if (!tpl) throw new SbBoxError({ status: 0, message: `sandbox ${this.id} has no portUrl (a handle made by ref() has no record until refresh())` })
     return tpl.replace('{port}', String(port))
   }
 
@@ -557,10 +646,19 @@ export class Sandbox {
     await this.http.request(this.p(), { method: 'DELETE', retry: true })
   }
 
-  /** Freeze. The server may answer 202 (still freezing); with `wait` (default) we poll until `frozen`. */
-  async freeze(opts: { wait?: boolean } & WaitOptions = {}): Promise<this> {
-    const r = await this.http.request<SandboxInfo & { status?: string }>(this.p('/freeze'), { method: 'POST', retry: true, timeout: 120 })
+  /**
+   * Freeze. The server may answer 202 (still freezing); with `wait` (default) we poll until `frozen`.
+   * An "already frozen" answer is not the record: the record is then read with one
+   * `GET /sandboxes/{id}`. A 202 without `wait` only sets the state it was told (no GET).
+   * `timeout` / `interval` bound that wait; `requestTimeout` is how long the freeze request itself may take (default 120 s).
+   */
+  async freeze(opts: FreezeOptions = {}): Promise<this> {
+    const r = await this.http.request<SandboxInfo & { status?: string }>(this.p('/freeze'), {
+      method: 'POST', retry: true, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })
     if (r.id) this.update(r)
+    // "Already frozen": the answer is not the record, so the record is read once.
+    else if (r.state === 'frozen') return this.refresh()
     else if (r.state) this._info = { ...this._info, state: r.state }
     if (opts.wait === false || this.state === 'frozen') return this
     return this.waitForState('frozen', { timeout: opts.timeout ?? 90, interval: opts.interval ?? 2 })
@@ -580,47 +678,58 @@ export class Sandbox {
     }
   }
 
-  /** `timeout` is the sandbox's new lifetime in seconds; `requestTimeout` is how long this call may take (default 120 s). */
-  async resume(opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
+  /**
+   * `timeout` is the sandbox's new lifetime in seconds (sent as given, fractions included);
+   * `requestTimeout` is how long this call may take (default 120 s).
+   */
+  async resume(opts: ResumeOptions = {}): Promise<this> {
     const json: Record<string, unknown> = {}
-    if (opts.timeout !== undefined) json.timeout = opts.timeout
+    if (opts.timeout !== undefined) json.timeout = lifetime('timeout', opts.timeout)
     return this.update(await this.http.request<SandboxInfo>(this.p('/resume'), {
-      method: 'POST', json, retry: true, timeout: opts.requestTimeout ?? BOOT_TIMEOUT,
+      method: 'POST', json, retry: true, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     }))
   }
 
-  async rollback(opts: { version?: number; timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
+  async rollback(opts: RollbackOptions = {}): Promise<this> {
     const json: Record<string, unknown> = { version: opts.version ?? 0 }
-    if (opts.timeout !== undefined) json.timeout = opts.timeout
+    if (opts.timeout !== undefined) json.timeout = lifetime('timeout', opts.timeout)
     return this.update(await this.http.request<SandboxInfo>(this.p('/rollback'), {
-      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT,
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     }))
+  }
+
+  /** Until when a `503` + `Retry-After` is waited out; `undefined` (the 503 is thrown at once) with `waitOnBusy: false`. */
+  private busyUntil(opts: { timeout?: number; waitOnBusy?: boolean }): number | undefined {
+    return opts.waitOnBusy === false ? undefined : Date.now() + (opts.timeout ?? 120) * 1000
   }
 
   /**
-   * Clone into a new sandbox owned by the caller. Retries on 503 + Retry-After until `timeout` (s);
-   * `requestTimeout` bounds each request (default 120 s).
+   * Clone into a new sandbox owned by the caller. Retries on 503 + Retry-After until `timeout` (s)
+   * unless `waitOnBusy: false`; `requestTimeout` bounds each request (default 120 s).
    */
-  async clone(opts: { version?: number; metadata?: Record<string, string>; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> {
+  async clone(opts: CloneOptions = {}): Promise<Sandbox> {
     const json: Record<string, unknown> = { version: opts.version ?? 0 }
     const md = ensureStringMap('metadata', opts.metadata)
     if (md) json.metadata = md
-    const total = opts.timeout ?? 120
     const info = await this.http.request<SandboxInfo>(this.p('/clone'), {
-      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: this.busyUntil(opts),
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })
     return new Sandbox(this.http, info)
   }
 
-  /** Set the lifetime deadline in seconds from now; 0 clears it. */
-  async setTimeout(seconds: number): Promise<void> {
-    await this.http.request(this.p('/timeout'), { method: 'POST', json: { timeout: seconds }, retry: true })
+  /** Set the lifetime deadline in seconds from now (sent as given, fractions included); 0 clears it. */
+  async setTimeout(seconds: number, opts: PassThroughOptions = {}): Promise<void> {
+    await this.http.request(this.p('/timeout'), {
+      method: 'POST', json: { timeout: lifetime('seconds', seconds) }, retry: true, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })
   }
 
-  async reset(opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<this> {
-    const total = opts.timeout ?? 120
+  /** Cold-boot from the disk. Retries on 503 + Retry-After until `timeout` (s) unless `waitOnBusy: false`. */
+  async reset(opts: ResetOptions = {}): Promise<this> {
     return this.update(await this.http.request<SandboxInfo>(this.p('/reset'), {
-      method: 'POST', timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
+      method: 'POST', timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: this.busyUntil(opts),
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     }))
   }
 
@@ -629,11 +738,13 @@ export class Sandbox {
    * only records the size; it takes effect on the next resume or reset. The returned
    * `ResourceUpdate` says how far it got (`applied` / `pending`).
    */
-  async growDisk(diskSizeGB: number, opts: { apply?: 'now' | 'later' } = {}): Promise<ResourceUpdate> {
+  async growDisk(diskSizeGB: number, opts: GrowDiskOptions = {}): Promise<ResourceUpdate> {
     if (opts.apply !== undefined && opts.apply !== 'now' && opts.apply !== 'later') throw new TypeError("apply must be 'now' or 'later'")
     const json: Record<string, unknown> = { diskSizeGB }
     if (opts.apply) json.apply = opts.apply
-    const raw = (await this.http.request<Record<string, unknown>>(this.p('/resources'), { method: 'PATCH', json, timeout: 120 })) ?? {}
+    const raw = (await this.http.request<Record<string, unknown>>(this.p('/resources'), {
+      method: 'PATCH', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })) ?? {}
     const pending = (raw.pending as Record<string, unknown> | undefined) ?? {}
     const sandbox = raw.sandbox as SandboxInfo | undefined
     if (sandbox) this.update(sandbox)
@@ -647,14 +758,15 @@ export class Sandbox {
    * Move the sandbox onto another template, keeping its disk. A cold boot, like `reset`:
    * processes are killed and memory is discarded. Pass the target's `templateId` or its name as
    * `template`. `Migration.changed` lists what differed; an empty list means the target differed
-   * in nothing and nothing was restarted. Retries on 503 + Retry-After until `timeout` (s).
+   * in nothing and nothing was restarted. Retries on 503 + Retry-After until `timeout` (s)
+   * unless `waitOnBusy: false`.
    */
   async migrate(opts: MigrateOptions): Promise<Migration> {
     if (!opts || Boolean(opts.templateId) === Boolean(opts.template)) throw new TypeError('migrate: pass templateId or template (a name), exactly one')
     const json = opts.templateId ? { templateId: opts.templateId } : { templateName: opts.template }
-    const total = opts.timeout ?? 120
     const raw = (await this.http.request<Record<string, unknown>>(this.p('/migrate'), {
-      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: Date.now() + total * 1000,
+      method: 'POST', json, timeout: opts.requestTimeout ?? BOOT_TIMEOUT, retryOn503Until: this.busyUntil(opts),
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })) ?? {}
     const m = (raw.migration as Record<string, unknown> | undefined) ?? {}
     const sandbox = raw.sandbox as SandboxInfo | undefined
@@ -667,15 +779,19 @@ export class Sandbox {
     }
   }
 
-  async metrics(opts: { start?: number; end?: number } = {}): Promise<MetricPoint[]> {
-    return this.http.request<MetricPoint[]>(this.p('/metrics'), { query: { start: opts.start, end: opts.end }, retry: true })
+  /** The metric points — an array that also carries `raw`, the answer as received (`hasMore` is always `false`). */
+  async metrics(opts: { start?: number; end?: number } = {}): Promise<ListResult<MetricPoint>> {
+    const data = await this.http.request<MetricPoint[]>(this.p('/metrics'), { query: { start: opts.start, end: opts.end }, retry: true })
+    return listResult<MetricPoint>(data, false, data)
   }
 
   async grant(userId: string, opts: GrantOptions = {}): Promise<Grant> {
     const json: Record<string, unknown> = { perm: opts.perm ?? 'read' }
     if (opts.expiresAt) json.expires_at = opts.expiresAt
     if (opts.reason) json.reason = opts.reason
-    return this.http.request<Grant>(this.p(`/grants/${encodeURIComponent(userId)}`), { method: 'PUT', json })
+    return this.http.request<Grant>(this.p(`/grants/${encodeURIComponent(userId)}`), {
+      method: 'PUT', json, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })
   }
 
   async grants(): Promise<Grant[]> {
@@ -706,14 +822,15 @@ export class Sandbox {
         } else if (ev.kind === 'exit') {
           return { stdout, stderr, exitCode: ev.exitCode ?? 0 }
         } else if (ev.kind === 'error') {
-          throw streamFailure(ev)
+          throw streamFailure(ev, this.http.secrets())
         }
       }
       throw new ResultUnknownError("the command's output stream ended without an exit status")
     }
     const body = execBody(command, opts, true, 600)
     return this.http.request<CommandResult>(this.p('/exec'), {
-      method: 'POST', json: body, timeout: (body.timeout as number) + 30, long: true, sent: true,
+      method: 'POST', json: body, timeout: opts.requestTimeout ?? (body.timeout as number) + EXEC_MARGIN, long: true, sent: true,
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })
   }
 
@@ -724,8 +841,9 @@ export class Sandbox {
   async *execStream(command: string | string[], opts: ExecOptions = {}): AsyncGenerator<ExecEvent> {
     const body = execBody(command, opts, true, 600)
     const res = await this.http.raw(this.p('/sse/exec'), {
-      method: 'POST', json: body, headers: { Accept: 'text/event-stream' }, timeout: (body.timeout as number) + 30,
-      long: true, sent: true,
+      method: 'POST', json: body, headers: { Accept: 'text/event-stream' },
+      timeout: opts.requestTimeout ?? (body.timeout as number) + EXEC_MARGIN,
+      long: true, sent: true, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })
     yield* execEvents(res)
   }
@@ -739,6 +857,9 @@ export class Sandbox {
     const env = ensureStringMap('envVars', opts.envVars)
     if (env) json.envVars = env
     if (opts.images) json.images = opts.images
-    return this.http.request<CodeResult>(this.p('/run-code'), { method: 'POST', json, timeout: timeout + 30, long: true, sent: true })
+    return this.http.request<CodeResult>(this.p('/run-code'), {
+      method: 'POST', json, timeout: opts.requestTimeout ?? timeout + EXEC_MARGIN, long: true, sent: true,
+      extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })
   }
 }

@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Secrets};
 use crate::transport::Transport;
 use crate::types::{ExecEvent, PtyOptions};
 
@@ -54,6 +54,24 @@ impl WsPty {
                 {
                     renewed = true;
                     t.auth.renew(&key).await?;
+                }
+                // The server answered the handshake with something other than the upgrade:
+                // an API error like any other, with the response's headers and body.
+                Err(WsError::Http(resp)) => {
+                    let text = resp
+                        .body()
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    return Err(Error::from_http(
+                        resp.status().as_u16(),
+                        resp.headers().clone(),
+                        &text,
+                        Secrets {
+                            key: Some(&key),
+                            token: None,
+                        },
+                    ));
                 }
                 Err(e) => return Err(Error::transport(e)),
             }

@@ -13,6 +13,9 @@ guide wins; fix this file.
 - **All lifetimes are seconds.** Never send `timeoutMs`.
 - `User-Agent: sbbox-<lang>-sdk/<version>` on every request.
 - Killed sandboxes answer `404 sandbox not found` everywhere, like unknown ids.
+- **Only `2xx` is a result.** The SDK's own transport does not follow redirects (the API key
+  never travels to another origin); a `3xx` that reaches the SDK is raised as an error (table
+  below) and is never retried.
 
 ## Keyless access (OIDC)
 
@@ -71,10 +74,13 @@ Two shapes, by route:
 - `422` FastAPI validation: `{"status": -2, "message": "...", "errors": [{"loc": [...], "msg": ...}]}`.
 - `503` may carry `Retry-After` (clone still starting, reset storage busy).
 
-Status → SDK error class (every class exposes `status`, `code`, `message`, `detail`, `retry_after`):
+Status → SDK error class (every class exposes `status`, `code`, `message`, `detail`, `retry_after`,
+and — for an error raised for an HTTP response — the response's `headers` and raw `body` text; see
+"Errors carry the answer"):
 
 | Status | Class | Notes |
 |---|---|---|
+| 3xx | the language's general API error (the base class; no subclass) | a redirect is not followed and is not a result; `status` is the `3xx`, `headers` has `Location` |
 | 400 | `ValidationError` | bad input |
 | 401 | `AuthenticationError` | missing / invalid key |
 | 402 | `InsufficientCreditsError` | `code=sb_box_insufficient_credits`, `balance` |
@@ -88,19 +94,183 @@ Status → SDK error class (every class exposes `status`, `code`, `message`, `de
 | 499 | `ClientDisconnectedError` |
 | 502 | `InterpreterStartFailedError` when `code=sb_box_interpreter_start_failed`, else `ServerError` |
 | 5xx | `ServerError` |
+| any other 4xx | the language's general API error |
 | transport | `ConnectionError`-equivalent of the language |
 
 Retry policy (built in, configurable, default on): idempotent reads (GET) and `freeze`/`resume`/
 `timeout`/`kill` retry up to 3× with jittered backoff (0.5 s, 1 s, 2 s) on connection errors and
 502/503/504; `clone` and `reset` honour `Retry-After` on 503 (default 2 s) up to the call deadline;
 `create`, `exec`, `run-code`, `commands/*`, file writes are **never** retried automatically.
-`migrate` honours `Retry-After` on 503 like `reset`. A call that is never retried and whose
+`migrate` honours `Retry-After` on 503 like `reset`. That wait can be turned off per call
+(`wait_on_busy=False`), and a client built with `retries=0` repeats nothing at all — see "Budgets
+on every call". A call that is never retried and whose
 connection breaks after the request was sent (`exec`, `sse/exec`, `run-code`) surfaces a distinct
 "result unknown" error: the command may have run.
 
 Connections: short calls and long-running calls (`exec`, `sse/exec`, `run-code`, file transfer,
 `commands/*/wait`, `commands/*/connect`, `pty/*/connect`, `ws/pty`) use separate pools; waiting for a free
 connection has its own budget (default 15 s) and its own error.
+
+## Rules added in 0.3 (the same in every SDK)
+
+Everything in this section is additive: a caller that uses none of it sends the same requests
+and gets the same results as before, except for the fixes listed at its end. Names are given in
+Python spelling; `DESIGN.md` has the spelling per language. "MUST" / "MUST NOT" are requirements
+on every SDK.
+
+### Handles by id — no request
+
+1. `client.sandboxes.ref(id)` returns a sandbox handle of **the same type** `sandboxes.get(id)`
+   returns, and MUST NOT send a request. It is not asynchronous in any language (no promise /
+   future / context). An empty (or blank) id is refused client-side, before any request: by
+   `ref` when it is called — or at the handle's first use, where the language's `ref` cannot
+   fail — and by every by-id call of the SDK, sandboxes and templates alike.
+2. An unfetched handle has its `id`; **every other record field is absent** — the language's
+   "no value" (`None` / `undefined` / zero value / `None`), `versions` and `metadata` empty, the
+   raw record empty. `state` in particular holds nothing the server did not report: `None`
+   (Python), `'unknown'` (TypeScript, whose `state` is not optional), `""` (Go, Rust). `port_url`
+   fails with a clear client-side error (there is no `portUrl` yet).
+3. The record is filled in by `refresh()` (`GET /sandboxes/{id}`) and by every lifecycle call
+   whose answer is the record (`freeze`, `resume`, `rollback`, `reset`, `grow_disk`, `migrate`) —
+   exactly as on a fetched handle. Nothing else fetches it: no method of an unfetched handle
+   sends a `GET /sandboxes/{id}` the caller did not ask for. `freeze` is the one call that
+   reads it, as always, when the answer is not the record: the "already frozen" answer is
+   followed by exactly one `GET /sandboxes/{id}`, and `wait` polls it; a `202` taken without
+   waiting sends no `GET` and sets only the state it was told.
+4. The whole per-sandbox surface works on it at once: `exec`, `exec_stream`, `run_code`, every
+   `files` call, `commands`, `pty`, the lifecycle calls, metrics, grants, `kill`.
+5. The id is not checked. An unknown or killed sandbox shows as `NotFoundError` on the first
+   call that reaches the API.
+6. Addressing needs the id only. Every route is under the one base URL whatever the sandbox's
+   region; the SDK does not route by region and a handle needs no `region`.
+7. `sandbox.commands.ref(exec_id, pid=None)` and `sandbox.pty.ref(exec_id, pid=None)` return the
+   handle types `commands.start` / `pty.open` return, and MUST NOT send a request. An empty exec
+   id is refused client-side. `pid` is the language's "not known" (`0` in Python and Go, `None`
+   in Rust) unless given.
+   - Command handle — by exec id alone: `input`, `close` (close input), `wait`,
+     `connect(from_seq=…)`, `result`. `kill(signal)` goes by pid (`POST …/commands/kill`): with
+     a known pid it sends that one request; without, it first reads `GET …/commands` once,
+     takes the `pid` of the row whose `execId` matches, remembers it on the handle, then kills.
+     No matching row → `NotFoundError` (status 404) raised client-side, and no kill is sent.
+   - PTY handle — by exec id alone: `input`, `resize`, `kill`, `connect`. (`pty/…/connect`
+     takes no position; `from_seq` exists on a command's stream only.)
+   - Output a handle "has seen" (`stdout` / `stderr` accumulated by `connect` / `result`) starts
+     empty on a `ref` handle.
+
+### Budgets on every call
+
+1. **`request_timeout`** (seconds) is accepted, on the handle methods **and on the by-id forms**
+   (`client.sandboxes.<call>(id, …)`), by: `create`, `freeze`, `resume`, `rollback`, `clone`,
+   `reset`, `migrate`, `grow_disk`, `exec`, `exec_stream`, `run_code`, `commands.start`,
+   `pty.open`, `templates.build`. The by-id forms take every option the handle methods take.
+2. When it is not given the budget is what it was: 120 s for `create`, `freeze` (the request,
+   not the wait for `frozen`), `resume`, `rollback`, `clone`, `reset`, `migrate`, `grow_disk`,
+   `commands.start`, `pty.open`, `templates.build`; the command's `timeout` **+ 30 s** for
+   `exec`, `exec_stream`, `run_code` (so 90 s with the default `timeout` of 60).
+3. `request_timeout` replaces that number and nothing else. It is applied the way the default
+   budget of that call is applied in that language (per attempt; a streamed call keeps its
+   0.2 meaning). It is never sent to the server: the command's own `timeout` in the body is
+   unchanged, and with `request_timeout` shorter than the command's `timeout` the request simply
+   ends first (a timeout of the transport kind — for `exec` / `exec_stream` / `run_code`, "result
+   unknown").
+4. **Connect timeout.** Connecting has its own bound, a client setting: `connect_timeout`,
+   default **10 s**. It applies to every call, including the ones without a deadline (`wait`,
+   the `connect` streams). No budget ever raises it — not a per-call `request_timeout`, not the
+   client's `timeout`, not a command timeout. A budget shorter than it bounds the whole call,
+   connecting included. Where the language's transport has no separate connect phase
+   (TypeScript `fetch`) or the caller supplied the transport, the SDK has nothing to set and
+   the call's budget is the only bound.
+5. **`wait_on_busy`** (default `True`) on `reset`, `clone`, `migrate` — handle and by-id forms,
+   one name everywhere. `False` turns off the `503` + `Retry-After` wait of that call: the first
+   `503` is raised at once as `ServerError` with `retry_after` set, after exactly one request.
+   The existing `timeout` of these calls (how long the wait may last, default 120 s) keeps its
+   meaning when the wait is on.
+6. **`retries=0`** on the client means no automatic repetition of any kind: no retry of reads
+   and idempotent calls on connection errors or 502/503/504, **and** no `503` + `Retry-After`
+   wait (as if every call said `wait_on_busy=False`). Every call then sends exactly one
+   request. Not retries, and unaffected: the polling a caller asks for (`freeze(wait=True)`,
+   `templates.wait_ready`) and the keyless-access re-exchange after a `401`.
+
+### Pass-through: what the SDK does not model yet
+
+1. **`extra_body`** — a mapping of top-level JSON fields — and **`extra_query`** — a mapping of
+   query parameters — are accepted, on the handle methods and the by-id forms, by: `create`,
+   `freeze`, `resume`, `rollback`, `clone`, `reset`, `migrate`, `grow_disk`, `set_timeout`,
+   `exec`, `exec_stream`, `run_code`, `commands.start`, `pty.open`, `templates.build`, and
+   `grant` (sandboxes and templates). `sandboxes.list` and `templates.list` accept
+   `extra_query`. The small control calls on a running process (`input`, `close`, `kill`,
+   `send_stdin`, `resize`) and the file routes take neither.
+2. Merge rule for the body: `body = {…the fields the SDK builds, …extra_body}` — a **shallow**
+   merge of top-level keys, and on a key present in both **the caller's value wins** (the whole
+   value: nested objects are replaced, not merged). The SDK does not validate, rename or drop
+   anything in `extra_body`; a null value is sent as JSON `null`.
+3. A call that sends no body (`freeze`, `reset`) still sends none when `extra_body` is absent
+   or empty; with keys, the body is that object with `Content-Type: application/json`.
+4. `extra_query` is merged the same way (the caller's key wins over one the SDK sets, such as
+   `state` on a listing). Values are scalars rendered as text — booleans as `true` / `false` —
+   and a null value leaves the parameter out. Absent or empty: the URL is unchanged.
+5. Neither changes the request budget, the retry class of the call, or how the answer is read.
+6. **Lifetimes go on the wire as given.** `set_timeout(seconds)` and the `timeout` of `resume`,
+   `rollback` and `create` accept any finite number of seconds and send it unchanged: never
+   rounded, truncated or converted. An integer is written as a JSON integer (`300` → `300`); a
+   number with a fraction keeps it (`1.5` → `1.5`). An integral float is still the caller's
+   number: it is written the way the language's JSON encoder writes that value — `300.0` in
+   Python and Rust, `300` in TypeScript and Go (which cannot tell it from the integer) — and
+   both spellings are the same JSON number. `NaN` and infinities are refused client-side.
+   The command `timeout` of `exec` / `run_code` is not a lifetime and stays a whole number.
+7. **List results keep their envelope.** `sandboxes.list()` and `templates.list()` return what
+   they returned (the rows, as the language's list type, with unchanged indexing, iteration,
+   length and equality) and also expose `has_more` — the answer's `hasMore`, `false` when the
+   answer has none (`GET /templates` today) — and `raw`, the decoded answer exactly as received
+   (the whole object, or the array when the server answers a bare one). `metrics()` exposes
+   `raw` (the array as received) the same way. Where a language cannot attach fields to the
+   list type it already returns (Go slices, Rust `Vec`), the existing call is left as it is and
+   a second call returns the envelope (`DESIGN.md`).
+
+### Errors carry the answer
+
+Every error raised for an HTTP response — whatever its class, and on every path (plain calls,
+SSE streams, file streams, the keyless exchange) — exposes, next to `code`, `message`, `detail`,
+`retry_after` and `request_id`:
+
+- `status` — the HTTP status;
+- `headers` — all response headers, in a mapping whose lookups ignore case;
+- `body` — the response body as text, exactly as received (empty string when there was none),
+  whether or not it was JSON. `detail` stays the parsed form.
+
+An error that was not raised for a response (transport failures, client-side waits and checks)
+has `status` 0, empty `headers` and an empty `body`. `headers` and `body` are not part of the
+error's message / string form.
+**Redaction covers everything an error exposes.** Whatever of the response an error carries —
+its message / string form, `detail`, `body`, the values of `headers`, and the language's debug
+form (`repr`, `%+v`, `{:?}`, `util.inspect`) — goes through the SDK's redaction first: an API key
+(a `gsk-…` token) is replaced by `gsk-REDACTED`, and any other credential the request itself
+carried — an API key that is not of that form, the OIDC token of a keyless exchange — is
+replaced by `[redacted]` wherever it appears (looked for as a literal only when it is 8
+characters or longer, so that it cannot rewrite ordinary text). JSON object keys are left alone.
+Nothing else is changed: a response that echoes no credential is carried byte for byte. Redaction is applied once, when the error is built, so every field of the
+error object holds redacted text (Go's `Message` and `Detail` fields included).
+
+### Fixes in 0.3 (behaviour a 0.2 caller can observe)
+
+1. A `3xx` answer raises the general API error instead of being returned as a result
+   ("Transport").
+2. `connect()` on a command stream that does not exist (`404`) raises `NotFoundError` instead
+   of yielding nothing — when the stream is opened, which in a lazy iterator is the first read.
+   `result()` (connect, then `wait`) keeps going: a `404` from the stream means there is nothing
+   to follow, and the `wait` that comes next reports the exit status or the `NotFoundError`.
+3. `connect(from_seq=0)` sends `?from_seq=0` (from the first event). Only an absent `from_seq`
+   sends no position.
+4. A file `download` to a path writes to a temporary file in the destination's directory
+   (`<dest>.<random>.part`) and renames it onto the destination when the whole file has
+   arrived. On any failure (`404`, a broken connection, a full disk) the temporary file is
+   removed: no empty or partial file is left, and a file that was already at the destination
+   keeps its content. A destination given as an open file / writer is written as the bytes
+   arrive and is the caller's to discard.
+5. The connect timeout no longer follows a call's budget (rule 4 of "Budgets on every call").
+6. Lifetimes are no longer truncated to whole seconds (rule 6 of "Pass-through").
+7. `retries=0` also turns off the `503` + `Retry-After` wait.
+8. Python: the package ships `py.typed`.
 
 ## Endpoints
 
@@ -146,10 +316,10 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 | `GET /sandboxes/{id}` | — | record |
 | `DELETE /sandboxes/{id}` | — | `{"status":"killed"}` |
 | `POST /sandboxes/{id}/freeze` | — | 200 record (frozen) · 200 `{"state":"frozen","status":"already frozen"}` · **202** `{"state":"freezing",…}` → poll GET until `frozen` (SDK `freeze(wait=True)` polls, default 90 s) |
-| `POST /sandboxes/{id}/resume` | `{timeout?}` | record (running); idempotent. 410 `disk_lost` = never frozen and the disk is gone → `recovery: ["reset","recreate"]` |
+| `POST /sandboxes/{id}/resume` | `{timeout?}` (seconds; a JSON number, fractions allowed) | record (running); idempotent. 410 `disk_lost` = never frozen and the disk is gone → `recovery: ["reset","recreate"]` |
 | `POST /sandboxes/{id}/rollback` | `{version=0, timeout?}` | record; `version 0` = newest save point (the latest freeze), which is not in `versions`. `versions` lists the save points before it, oldest first: after the first freeze its one entry is the state the sandbox started from, and each later freeze adds the previous freeze's state under the next number. At most 5 are kept (the oldest are dropped; numbers are not reused); an unknown number is 404. Only a settled sandbox (frozen / failed / exited) can be rolled back: 409 while it is running. 410 `disk_lost` here = never frozen and the disk is gone → create a new sandbox |
 | `POST /sandboxes/{id}/clone` | `{version=0, metadata?}` | new record (owner = caller); 503 + Retry-After while starting |
-| `POST /sandboxes/{id}/timeout` | `{timeout}` (0 clears) | `{"status":"ok"}` |
+| `POST /sandboxes/{id}/timeout` | `{timeout}` (seconds; a JSON number, fractions allowed; 0 clears) | `{"status":"ok"}` |
 | `POST /sandboxes/{id}/reset` | — | record (running); 410 `disk_lost` → `recovery: ["resume","rollback","recreate"]` — `rollback(0)` when `versions` is non-empty |
 | `GET /sandboxes/{id}/metrics?start=&end=` | unix seconds | `[{timestamp,timestampUnix,cpuCount,cpuUsedPct,memUsed,memTotal,memCache,diskUsed,diskTotal}]` |
 | `PATCH /sandboxes/{id}/resources` | `{diskSizeGB (required, grow only), apply?: "now"|"later"}` | `{"sandbox": record, "applied": {"diskSizeGB": "host+guest"|"host"|"recorded"}, "pending": {} | {"diskSizeGB": "guest-resize"|"next-resume"}}`; 400 smaller than the current size / out of range (the current size is accepted and changes nothing), 409 `sb_box_spec_limit` or mid-transition |
@@ -168,7 +338,7 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 | `POST /sandboxes/{id}/commands/{execId}/input` | `{data}` | `{"written"}` |
 | `POST /sandboxes/{id}/commands/{execId}/close` | — | `{"status":"ok"}` |
 | `POST /sandboxes/{id}/commands/{execId}/wait` | — | `{"exitCode"}` (blocks) |
-| `GET /sandboxes/{id}/commands/{execId}/connect` | header `Last-Event-ID` or `?from_seq=` to reattach | SSE: `stdout`/`stderr` `{"data"}` with `id:` = sequence, `event: gap` `{"error"}` (output lost between seqs), `event: error`, terminal `event: done` `{"status":"disconnected"}`. After the command has exited the stream is either 404 (unknown execId) or `event: error` ("session not re-attachable …") followed by `done` — SDKs end the iterator in both cases. Detaching never kills the process (guide §8.3 / §15.4) |
+| `GET /sandboxes/{id}/commands/{execId}/connect` | header `Last-Event-ID` or `?from_seq=` to reattach (`from_seq=N` = the events after sequence `N`; `from_seq=0` = from the first event) | SSE: `stdout`/`stderr` `{"data"}` with `id:` = sequence, `event: gap` `{"error"}` (output lost between seqs), `event: error`, terminal `event: done` `{"status":"disconnected"}`. After the command has exited the stream is either 404 (unknown execId) or `event: error` ("session not re-attachable …") followed by `done`. SDKs raise `NotFoundError` for the 404 (a stream that does not exist is not an empty stream) and end the iterator after `done`. Detaching never kills the process (guide §8.3 / §15.4) |
 | `POST /sandboxes/{id}/commands/kill` | `{pid, signal=9}` | `{"status":"ok"}` |
 | `POST /sandboxes/{id}/commands/send-stdin` | `{pid, data}` | `{"status":"ok"}` |
 
@@ -208,3 +378,11 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 11. `POST /timeout` sets the lifetime from now — it can shorten as well as extend; `0` clears it.
 12. Large files are streamed in both directions; when the length is known it is sent as
     `Content-Length` and compared with `written`.
+13. A handle made from an id (`ref`) sends no request until it is used, and never fetches the
+    record on its own.
+14. A per-call budget never widens the connect timeout; `retries=0` repeats nothing.
+15. `extra_body` keys win over the SDK's; lifetimes are sent as given; lists keep `has_more`
+    and `raw`.
+16. Every HTTP error carries `status`, `headers` and the raw `body`; a `3xx` is an error.
+17. A failed download leaves no file behind; a missing command stream is `NotFoundError`;
+    `from_seq=0` is a position.

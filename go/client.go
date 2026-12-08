@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,9 +43,14 @@ type Client struct {
 	limits      PoolLimits
 	longLimits  PoolLimits
 	poolTimeout time.Duration
-	gate        *poolGate
-	longGate    *poolGate
-	owned       []*http.Client
+	// connectTimeout bounds connecting on the transports the SDK builds
+	// (0 = no bound of its own). onDial, when set by a test, sees the dialer
+	// of every connection the SDK opens.
+	connectTimeout time.Duration
+	onDial         func(*net.Dialer)
+	gate           *poolGate
+	longGate       *poolGate
+	owned          []*http.Client
 	// oidc is set on a keyless client (NewFromOIDC): the key comes from it.
 	oidc *oidcAuth
 
@@ -64,7 +70,10 @@ func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = u } }
 // WithHTTPClient replaces the underlying *http.Client. Without
 // WithLongHTTPClient it carries the long-running calls too, and pooling is
 // the caller's: the SDK then bounds concurrency only where WithPoolLimits /
-// WithLongPoolLimits set MaxConns.
+// WithLongPoolLimits set MaxConns. The client is used as it is: its dial
+// timeout and its redirect policy are the caller's (WithConnectTimeout does
+// not apply; set CheckRedirect to return http.ErrUseLastResponse to keep the
+// API key from following a redirect — the SDK's own clients do).
 func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.http = h } }
 
 // WithLongHTTPClient replaces the *http.Client used for long-running calls
@@ -87,6 +96,9 @@ const (
 	defaultLongMaxConns = 200
 	defaultMaxIdleConns = 20
 	defaultPoolTimeout  = 15 * time.Second
+	// DefaultConnectTimeout is the bound on connecting when WithConnectTimeout
+	// is not given.
+	DefaultConnectTimeout = 10 * time.Second
 )
 
 // WithPoolLimits sizes the pool for short calls.
@@ -125,8 +137,31 @@ func WithRequestHook(hook func(*http.Request) error) Option {
 // WithTimeout sets the default per-request timeout (default 60 s).
 func WithTimeout(d time.Duration) Option { return func(c *Client) { c.timeout = d } }
 
-// WithRetries sets the retry count for idempotent calls (default 3; 0 disables).
+// WithRetries sets the retry count for idempotent calls (default 3). 0 means
+// no automatic repetition of any kind: every call sends exactly one request —
+// no retry on connection errors or 502/503/504, and no wait on 503 +
+// Retry-After in Clone / Reset / Migrate (as if each said
+// WithWaitOnBusy(false)). The polling a caller asks for (Freeze with wait,
+// Templates.WaitReady) and the re-exchange of a keyless client after a 401
+// are not retries and stay.
 func WithRetries(n int) Option { return func(c *Client) { c.retries = n } }
+
+// WithConnectTimeout bounds connecting — the TCP dial, and the TLS handshake
+// after it — on every call (default 10 s), including the ones without a
+// deadline (Wait, the Connect streams, the WebSocket terminal). No budget
+// raises it: not WithTimeout, not a per-call WithRequestTimeout, not a command
+// timeout; a budget (or a context deadline) shorter than it still bounds the
+// whole call. d <= 0 removes the bound: only the call's budget then limits
+// connecting. It applies to the transports the SDK builds; a client passed
+// with WithHTTPClient / WithLongHTTPClient keeps its own dialer.
+func WithConnectTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if d < 0 {
+			d = 0
+		}
+		c.connectTimeout = d
+	}
+}
 
 // WithUserAgentSuffix appends a product token to the User-Agent.
 func WithUserAgentSuffix(s string) Option { return func(c *Client) { c.uaSuffix = s } }
@@ -136,9 +171,12 @@ func New(opts ...Option) (*Client, error) { return newClient(false, opts) }
 
 // newClient builds the client; a keyless one (NewFromOIDC) has no stored key.
 func newClient(keyless bool, opts []Option) (*Client, error) {
-	c := &Client{timeout: 60 * time.Second, retries: 3, poolTimeout: defaultPoolTimeout}
+	c := &Client{timeout: 60 * time.Second, retries: 3, poolTimeout: defaultPoolTimeout, connectTimeout: DefaultConnectTimeout}
 	for _, o := range opts {
 		o(c)
+	}
+	if c.retries < 0 {
+		c.retries = 0
 	}
 	for k := range c.headers {
 		switch strings.ToLower(strings.TrimSpace(k)) {
@@ -172,12 +210,12 @@ func newClient(keyless bool, opts []Option) (*Client, error) {
 	// long commands cannot keep the short calls waiting for a connection.
 	shortOwned, longOwned := c.http == nil, c.long == nil && c.http == nil
 	if c.http == nil {
-		c.http = &http.Client{Transport: newTransport(c.limits)}
+		c.http = &http.Client{Transport: c.newTransport(c.limits), CheckRedirect: noRedirect}
 		c.owned = append(c.owned, c.http)
 	}
 	if c.long == nil {
 		if shortOwned {
-			c.long = &http.Client{Transport: newTransport(c.longLimits)}
+			c.long = &http.Client{Transport: c.newTransport(c.longLimits), CheckRedirect: noRedirect}
 			c.owned = append(c.owned, c.long)
 		} else {
 			c.long = c.http
@@ -190,10 +228,26 @@ func newClient(keyless bool, opts []Option) (*Client, error) {
 	return c, nil
 }
 
+// noRedirect is the redirect policy of the SDK's own clients: a 3xx is not
+// followed (the API key never travels to another origin); it comes back as
+// the response and is returned as an *APIError.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// dialContext opens the connections of the SDK's own transports, bounded by
+// the client's connect timeout whatever the budget of the call is.
+func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: c.connectTimeout, KeepAlive: 30 * time.Second}
+	if c.onDial != nil {
+		c.onDial(d)
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
 // newTransport is the SDK's own connection pool: the process defaults (proxy
-// from the environment, HTTP/2, dial and TLS timeouts) with the idle limit of
-// the pool. The in-flight bound is the poolGate, not MaxConnsPerHost.
-func newTransport(l PoolLimits) *http.Transport {
+// from the environment, HTTP/2) with the client's connect timeout and the
+// idle limit of the pool. The in-flight bound is the poolGate, not
+// MaxConnsPerHost.
+func (c *Client) newTransport(l PoolLimits) *http.Transport {
 	var t *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		t = dt.Clone()
@@ -212,6 +266,8 @@ func newTransport(l PoolLimits) *http.Transport {
 	}
 	t.MaxIdleConns = idle
 	t.MaxIdleConnsPerHost = idle
+	t.DialContext = c.dialContext
+	t.TLSHandshakeTimeout = c.connectTimeout
 	return t
 }
 

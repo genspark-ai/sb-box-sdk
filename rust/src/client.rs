@@ -48,7 +48,7 @@ const DEFAULT_LONG_LIMITS: PoolLimits = PoolLimits {
     max_idle_per_host: 20,
 };
 const DEFAULT_POOL_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Headers a caller may not set through `default_header(s)`: the SDK owns them.
 const RESERVED_HEADERS: [&str; 2] = ["x-api-key", "user-agent"];
 
@@ -73,6 +73,7 @@ pub struct ClientBuilder {
     limits: Option<PoolLimits>,
     long_limits: Option<PoolLimits>,
     pool_timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
     headers: Vec<(String, String)>,
     hook: Option<RequestHook>,
 }
@@ -102,7 +103,11 @@ impl ClientBuilder {
         self.timeout = Some(timeout);
         self
     }
-    /// Retry attempts for idempotent calls (3). `0` disables retries.
+    /// Retry attempts for idempotent calls (3). `0` means no automatic repetition of any
+    /// kind: no retry of reads and idempotent calls, and no wait on the `503` +
+    /// `Retry-After` answer of `clone_sandbox` / `reset` / `migrate` either — every call
+    /// sends exactly one request. (Polling you ask for — `freeze(wait)`, `wait_ready` — and
+    /// the keyless re-exchange after a `401` are not retries.)
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = Some(retries);
         self
@@ -114,6 +119,11 @@ impl ClientBuilder {
     }
     /// Bring your own `reqwest::Client` (proxies, TLS roots …). Without
     /// [`long_http_client`](Self::long_http_client) it carries the long-running calls too.
+    ///
+    /// Its connect timeout and redirect policy are yours: the SDK sets
+    /// [`connect_timeout`](Self::connect_timeout) and "follow no redirect" only on the
+    /// clients it builds. Give it `reqwest::redirect::Policy::none()` so the API key never
+    /// follows a redirect; a `3xx` that reaches the SDK is [`Error::Api`] either way.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
@@ -141,6 +151,15 @@ impl ClientBuilder {
     /// [`Error::PoolTimeout`]. Nothing has been sent at that point.
     pub fn pool_timeout(mut self, timeout: Duration) -> Self {
         self.pool_timeout = Some(timeout);
+        self
+    }
+    /// How long connecting may take (10 s), on the HTTP clients the SDK builds. It applies
+    /// to every call, including the ones without a deadline (`wait`, the `connect`
+    /// streams), and no budget raises it: not a per-call `with_request_timeout`, not
+    /// [`timeout`](Self::timeout), not a command timeout. A budget shorter than it bounds
+    /// the whole call, connecting included.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
         self
     }
     /// Add a header to every request. `X-Api-Key` and `User-Agent` belong to the SDK and are
@@ -237,10 +256,13 @@ impl ClientBuilder {
         };
         let short_max = bound(short_owned, self.limits, DEFAULT_LIMITS);
         let long_max = bound(long_owned, self.long_limits, DEFAULT_LONG_LIMITS);
+        let connect_timeout = self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
         let make = |l: PoolLimits| {
             reqwest::Client::builder()
                 .pool_max_idle_per_host(l.max_idle_per_host)
-                .connect_timeout(CONNECT_TIMEOUT)
+                .connect_timeout(connect_timeout)
+                // Only 2xx is a result, and the API key never travels to another origin.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| Error::Config(format!("http client: {e}")))
         };
@@ -327,7 +349,7 @@ impl Client {
 
     /// Template operations.
     pub fn templates(&self) -> Templates {
-        Templates { t: self.t.clone() }
+        Templates::new(self.t.clone())
     }
 
     /// Sandbox operations.

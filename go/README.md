@@ -61,14 +61,26 @@ func main() {
 | `sbbox.WithAPIKey(key)` | `SBBOX_API_KEY`, then `GSK_API_KEY` | required (not with `NewFromOIDC`, see below) |
 | `sbbox.WithBaseURL(url)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | `sbbox.WithTimeout(d)` | — | 60 s per request |
-| `sbbox.WithRetries(n)` | — | 3 |
+| `sbbox.WithRetries(n)` | — | 3; `0` repeats nothing, the wait on `503` + `Retry-After` included |
+| `sbbox.WithConnectTimeout(d)` | — | 10 s to connect, whatever the budget of the call is |
 | `sbbox.WithUserAgentSuffix(s)` | — | — |
 | `sbbox.WithDefaultHeaders(map[string]string{…})` | — | added to every request (not `X-Api-Key` / `User-Agent`: `New` fails) |
 | `sbbox.WithRequestHook(func(*http.Request) error)` | — | runs on every request before it is sent, e.g. to refresh a credential |
 | `sbbox.WithPoolLimits(l)`, `sbbox.WithLongPoolLimits(l)` (`sbbox.PoolLimits{MaxConns, MaxIdleConns}`) | — | 100 connections for short calls, 200 for long-running ones; 20 idle kept |
 | `sbbox.WithPoolTimeout(d)` | — | 15 s to get a free connection, then `*PoolTimeoutError` |
 | `sbbox.WithHTTPClient(c)`, `sbbox.WithLongHTTPClient(c)` | — | the SDK's own two pools |
-| `sbbox.WithRequestTimeout(d)` on `Resume` / `Rollback` / `Clone` / `Reset`; `RequestTimeout` in `CreateOptions` / `MigrateOptions` | — | 120 s for that call |
+
+Per call — trailing options of the lifecycle and command calls (`Create`, `Freeze`, `Resume`,
+`Rollback`, `Clone`, `Reset`, `Migrate`, `GrowDisk`, `SetTimeout`, `Grant`, `Exec`, `ExecStream`,
+`RunCode`, `Commands.Start`, `Pty.Open`, `Templates.Build`), on the handle and on
+`client.Sandboxes` by id alike:
+
+| Option | What it does |
+|---|---|
+| `sbbox.WithRequestTimeout(d)` | how long each request of the call may take, in place of the default (120 s for the lifecycle calls, `Commands.Start`, `Pty.Open` and `Templates.Build`; the command `Timeout` + 30 s for `Exec` / `ExecStream` / `RunCode`; `WithTimeout` for `SetTimeout` and `Grant`). Never sent to the server |
+| `sbbox.WithWaitOnBusy(false)` | `Clone` / `Reset` / `Migrate`: return the first `503` at once (`*ServerError`, `RetryAfter`) instead of waiting it out |
+| `sbbox.WithExtraBody(map[string]any{…})`, `sbbox.WithExtraQuery(map[string]any{…})` | fields and query parameters the SDK does not model yet; your key wins over the SDK's |
+| `sbbox.WithLifetime(seconds)` | `SetTimeout` / `Resume` / `Rollback` / `Create`: a lifetime with a fraction (`1.5`), sent as given |
 
 Retries: reads and idempotent lifecycle calls retry on 502/503/504 and connection errors;
 `Create`, `Exec`, `RunCode` and file writes never retry.
@@ -147,6 +159,8 @@ client.Templates.Grant(ctx, id, userID, &sbbox.GrantOptions{Perm: "read"}) // Gr
 
 // Sandboxes
 client.Sandboxes.Create / List(ctx, "running", "frozen") / Shared / Get / Kill
+sb := client.Sandboxes.Ref(id)                                         // a handle from an id: no request (see below)
+page, _ := client.Sandboxes.ListPage(ctx, []string{"running"})         // page.Items, page.HasMore, page.Raw
 client.Sandboxes.Create(ctx, sbbox.CreateOptions{Template: "mine", Region: "westus2"}) // where the name is looked up
 client.Sandboxes.Freeze(ctx, id, true) / Resume / Rollback / Clone / SetTimeout / Reset / Metrics
 client.Sandboxes.GrowDisk / Migrate
@@ -178,11 +192,45 @@ ws, _ := sb.Pty.ConnectWS(ctx, &sbbox.PtyOptions{Rows: 40, Cols: 120}) // bidire
 `Freeze(ctx, true)` waits until the sandbox is frozen even when the server answers
 "freezing"; `Clone` waits while the clone is still starting.
 
+## Handles from ids
+
+A service that keeps sandbox ids in its own store does not need to fetch a record before
+every call:
+
+```go
+sb := client.Sandboxes.Ref(sandboxID) // no request, no error
+res, err := sb.Exec(ctx, []string{"make", "test"}, nil,
+	sbbox.WithRequestTimeout(10*time.Minute))  // the first request is the exec itself
+if sbbox.IsNotFound(err) { /* unknown id, or the sandbox was killed */ }
+
+cmd := sb.Commands.Attach(execID, 0) // a running command from its exec id; pid 0 = not known
+st, err := cmd.ConnectFrom(ctx, lastSeq) // 0 = from the first event
+err = cmd.Kill(ctx, 15)              // looks the pid up once, then signals
+term := sb.Pty.Attach(ptyExecID, 0)  // Input / Resize / Kill / Connect
+```
+
+`Ref` returns the same `*Sandbox` as `Get`, holding the id only: `State` is `""` and
+`PortURL(port)` is `""` until `Refresh` — or a lifecycle call that answers the record
+(`Freeze`, `Resume`, `Rollback`, `Reset`, `GrowDisk`, `Migrate`) — fills the record in. Nothing
+else fetches it. An empty id is refused on first use, before anything is sent.
+
+```go
+// One request, no waiting, and a field the SDK does not know yet:
+_, err := client.Sandboxes.Reset(ctx, id, sbbox.WithWaitOnBusy(false),
+	sbbox.WithExtraBody(map[string]any{"someNewField": true}))
+var api *sbbox.APIError
+if errors.As(err, &api) && api.Status == 503 {
+	retryIn := api.RetryAfter                  // also api.Header.Get("Retry-After"), api.Body
+}
+client.Sandboxes.SetTimeout(ctx, id, 0, sbbox.WithLifetime(90.5)) // 90.5 s from now
+```
+
 ## Errors
 
 Every failed call returns an error wrapping `*sbbox.APIError` (`Status`, `Code`,
-`Message`, `Detail`, `RetryAfter`, `RequestID`, `Fields`). Use the typed errors or
-helpers to branch:
+`Message`, `Detail`, `RetryAfter`, `RequestID`, `Fields`, and the response itself: `Header`,
+an `http.Header`, and `Body`, its raw text — on streamed calls and the keyless exchange too).
+Use the typed errors or helpers to branch:
 
 ```go
 sb, err := client.Sandboxes.Create(ctx, sbbox.CreateOptions{})
@@ -214,13 +262,21 @@ case sbbox.IsTransport(err):           // any other network failure (also true f
 | 428 | `*MemoryExpiredError` |
 | 499 | `*ClientDisconnectedError` |
 | 5xx | `*InterpreterStartFailedError` (502 interpreter), else `*ServerError` |
+| 3xx, any other 4xx | `*APIError` itself — the SDK does not follow redirects: `Header.Get("Location")` says where one pointed |
 | — | `*TransportError` — no response (connection / IO failure) |
 | — | `*ResultUnknownError` — the connection broke after an `Exec` / `ExecStream` / `RunCode` request was sent: the command may have run. Also a `*TransportError`; these calls are never retried for you |
 | — | `*PoolTimeoutError` — no free connection within the pool timeout; nothing was sent. Also a `*TransportError` (`errors.Is(err, sbbox.ErrPoolTimeout)`) |
 | — | `*IncompleteWriteError` — a file write stored a different number of bytes than were sent (`Expected`, `Written`) |
 | — | `*OIDCError` — keyless access: the OIDC token could not be obtained, or its key expired and cannot be renewed (`sbbox.IsOIDC`) |
 
-API keys and OIDC tokens never appear in error messages.
+Redaction covers everything an error exposes. Whatever an error carries of the response —
+`Error()`, `Message`, `Detail`, `Body`, `Code`, `Fields`, the values of `Header`, and what
+`%v` / `%+v` / `%#v` print — is redacted when the error is built: an API key (`gsk-…`) reads
+`gsk-REDACTED`, and any other credential the request itself carried — an API key that is not
+of that form, the OIDC token of a keyless exchange — reads `[redacted]` wherever the response
+echoes it (looked for as a literal only when it is 8 characters or longer, so that it cannot
+rewrite ordinary text). JSON object keys are left alone. Nothing else is changed: a response that echoes no
+credential is carried byte for byte.
 
 ## Running many sandboxes from one process
 
@@ -282,8 +338,15 @@ the write is checked against what the sandbox stored (`*IncompleteWriteError`).
   compare with `sb.TimeoutAt` first.
 - **`Exec` is never retried.** On `*ResultUnknownError`, look at the sandbox before running
   the command again.
-- **The per-call budget and the context both apply.** `WithRequestTimeout` (or the 120 s
-  default) bounds each request of a boot call; a shorter context deadline still ends it first.
+- **The per-call budget and the context both apply.** `WithRequestTimeout` (or the call's
+  default) bounds each request of the call; a shorter context deadline still ends it first.
+  Connecting has its own bound (`WithConnectTimeout`, 10 s) that no budget raises.
+- **`WithRetries(0)` means one request per call**: no retry of reads, and no wait on a `503`
+  from `Clone` / `Reset` / `Migrate`. `Freeze(ctx, true)` and `Templates.WaitReady` still poll.
+- **`Files.Download` to a path is all or nothing**: the bytes go to a temporary file beside
+  the destination, renamed onto it when the transfer is complete.
+- **`WithHTTPClient` is used as it is.** Its dial timeout and redirect policy are yours; set
+  `CheckRedirect` to return `http.ErrUseLastResponse` so the API key never follows a redirect.
 
 ## Examples
 

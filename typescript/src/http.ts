@@ -1,6 +1,6 @@
 import { errorFromResponse, PoolTimeoutError, redact, ResultUnknownError, SbBoxConnectionError, SbBoxError } from './errors.js'
 
-export const SDK_VERSION = '0.2.0'
+export const SDK_VERSION = '0.3.0'
 export const DEFAULT_BASE_URL = 'https://www.genspark.ai/api/sb-box/v1'
 /** Seconds a request may wait for a free connection slot. */
 export const DEFAULT_POOL_TIMEOUT = 15
@@ -76,7 +76,11 @@ export interface HttpOptions {
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   query?: Record<string, string | number | undefined>
+  /** The caller's `extraQuery`: set after `query`, its keys win; `null` / `undefined` leaves the parameter out. */
+  extraQuery?: Record<string, string | number | boolean | null | undefined>
   json?: unknown
+  /** The caller's `extraBody`: merged over `json` (shallow, its keys win); empty or absent changes nothing. */
+  extraBody?: Record<string, unknown>
   /** A `ReadableStream` is sent as it is produced (`duplex: 'half'`). */
   body?: Uint8Array | string | Blob | ReadableStream<Uint8Array>
   /** `Content-Length` of a streamed body, when the caller knows it. */
@@ -87,7 +91,7 @@ export interface RequestOptions {
   timeout?: number
   /** Retry on connection errors and 502/503/504 (default false). */
   retry?: boolean
-  /** Honour `Retry-After` on 503 until `deadlineMs`. */
+  /** Honour `Retry-After` on 503 until `deadlineMs`. Ignored by a client made with `retries: 0`. */
   retryOn503Until?: number
   /** Return the raw Response (streams, bytes). */
   raw?: boolean
@@ -192,9 +196,20 @@ function neverSent(e: unknown): boolean {
 }
 
 /** The SDK error for a request (or response body) that failed without an HTTP status. */
-function transportError(message: string, e: unknown, sent: boolean | undefined): SbBoxConnectionError {
-  if (sent && !neverSent(e)) return new ResultUnknownError(message, e)
-  return new SbBoxConnectionError(message, e)
+function transportError(message: string, e: unknown, sent: boolean | undefined, secrets?: readonly (string | undefined)[]): SbBoxConnectionError {
+  if (sent && !neverSent(e)) return new ResultUnknownError(message, e, secrets)
+  return new SbBoxConnectionError(message, e, secrets)
+}
+
+/**
+ * The JSON body of a call with the caller's `extraBody` merged in: a shallow merge of top-level
+ * keys in which the caller's value wins. A call that sends no body stays without one unless
+ * `extraBody` has keys.
+ */
+export function mergeBody(json: unknown, extra: Record<string, unknown> | undefined): unknown {
+  if (!extra || typeof extra !== 'object' || Object.keys(extra).length === 0) return json
+  const base = json && typeof json === 'object' && !Array.isArray(json) ? (json as Record<string, unknown>) : {}
+  return { ...base, ...extra }
 }
 
 function setHeader(headers: Record<string, string>, name: string, value: string): void {
@@ -224,16 +239,30 @@ export class Http {
     this.poolTimeoutMs = pt === null || !Number.isFinite(pt) ? null : pt * 1000
   }
 
+  private lastKey?: string
+
+  /** The credentials this client sends: replaced in everything an error exposes. */
+  secrets(): Array<string | undefined> {
+    return [this.opts.apiKey || undefined, this.lastKey]
+  }
+
   /** The API key to send now (for transports that do not go through `request`, e.g. a WebSocket). */
   apiKey(): Promise<string> {
     return this.opts.auth ? this.opts.auth.apiKey() : Promise.resolve(this.opts.apiKey)
   }
 
-  url(path: string, query?: RequestOptions['query']): string {
+  url(path: string, query?: RequestOptions['query'], extraQuery?: RequestOptions['extraQuery']): string {
     const u = new URL(this.opts.baseUrl.replace(/\/+$/, '') + path)
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, String(v))
+      }
+    }
+    if (extraQuery) {
+      // The caller's key wins over one the SDK sets; a null value leaves the parameter out.
+      for (const [k, v] of Object.entries(extraQuery)) {
+        if (v === undefined || v === null) u.searchParams.delete(k)
+        else u.searchParams.set(k, String(v))
       }
     }
     return u.toString()
@@ -257,16 +286,17 @@ export class Http {
     for (const [k, v] of Object.entries(opts.headers ?? {})) setHeader(headers, k, v)
     let body: BodyInit | undefined
     let streamed = false
-    if (opts.json !== undefined) {
+    const json = mergeBody(opts.json, opts.extraBody)
+    if (json !== undefined) {
       setHeader(headers, 'Content-Type', 'application/json')
-      body = JSON.stringify(opts.json)
+      body = JSON.stringify(json)
     } else if (opts.body !== undefined) {
       setHeader(headers, 'Content-Type', opts.contentType ?? 'application/octet-stream')
       body = opts.body as BodyInit
       streamed = typeof opts.body === 'object' && typeof (opts.body as ReadableStream).getReader === 'function'
       if (streamed && opts.contentLength !== undefined) setHeader(headers, 'Content-Length', String(opts.contentLength))
     }
-    const url = this.url(path, opts.query)
+    const url = this.url(path, opts.query, opts.extraQuery)
     const timeoutMs = (opts.timeout ?? this.opts.timeout) * 1000
     const maxAttempts = opts.retry ? 1 + Math.max(0, this.opts.retries) : 1
     const gate = opts.long ? this.longGate : this.gate
@@ -281,6 +311,8 @@ export class Http {
       attempt++
       // Keyless access: the key is obtained (or renewed) before a slot is taken.
       const key = auth ? await auth.apiKey(refusedKey) : undefined
+      if (key !== undefined) this.lastKey = key
+      const secrets = [this.opts.apiKey || undefined, key]
       // Waiting for a slot has its own budget and its own error; it is never retried.
       const releaseSlot = await gate.acquire(this.poolTimeoutMs, `${method} ${path}`)
       const req: OutgoingRequest = { method, url, headers: { ...headers } }
@@ -301,7 +333,11 @@ export class Http {
         clearTimeout(timer)
         opts.signal?.removeEventListener('abort', onAbort)
       }
-      const init: RequestInit & { duplex?: 'half' } = { method, headers: req.headers, body, signal: ac.signal }
+      // Redirects are never followed: the API key stays on the API's origin, and only 2xx is a
+      // result. A 3xx comes back as it is and is raised below as the base `SbBoxError`. A
+      // `fetch` the caller supplied gets the same instruction; whatever 3xx it hands back is
+      // raised the same way.
+      const init: RequestInit & { duplex?: 'half' } = { method, headers: req.headers, body, signal: ac.signal, redirect: 'manual' }
       if (streamed) init.duplex = 'half'
       let res: Response
       try {
@@ -315,7 +351,7 @@ export class Http {
           continue
         }
         const msg = e instanceof Error ? e.message : String(e)
-        throw transportError(`${method} ${path}: ${redact(msg)}`, e, opts.sent)
+        throw transportError(`${method} ${path}: ${redact(msg)}`, e, opts.sent, secrets)
       }
       if (opts.raw && res.ok) {
         if (!res.body) {
@@ -330,15 +366,15 @@ export class Http {
           if (bounded) disarm()
           releaseSlot()
         }
-        return guardBody(res, ac.signal, release, `${method} ${path}`, `stream timed out after ${timeoutMs / 1000}s`, opts.sent)
+        return guardBody(res, ac.signal, release, `${method} ${path}`, `stream timed out after ${timeoutMs / 1000}s`, opts.sent, secrets)
       }
       if (res.ok) {
         try {
-          return await this.parseBody(res)
+          return (await this.parseBody(res)).parsed
         } catch (e) {
           if (opts.signal?.aborted) throw e
           const msg = e instanceof Error ? e.message : String(e)
-          throw transportError(`${method} ${path}: ${redact(msg)}`, e, opts.sent)
+          throw transportError(`${method} ${path}: ${redact(msg)}`, e, opts.sent, secrets)
         } finally {
           disarm()
           releaseSlot()
@@ -346,15 +382,19 @@ export class Http {
       }
 
       let parsed: unknown
+      let text = ''
       try {
-        parsed = await this.parseBody(res)
+        ({ parsed, text } = await this.parseBody(res))
       } catch {
         parsed = undefined
       } finally {
         disarm()
         releaseSlot()
       }
-      const err = errorFromResponse(res.status, parsed, res.headers)
+      const err = res.status === 0 && res.type === 'opaqueredirect'
+        // A browser hides a redirect it was told not to follow: no status, no headers.
+        ? new SbBoxError({ status: 0, message: `${method} ${path}: the API answered with a redirect, which is not followed` })
+        : errorFromResponse(res.status, parsed, res.headers, text, secrets)
 
       // The key was revoked or expired early: one fresh exchange, one more try. A 401 means the
       // request was not carried out, so this is safe for calls that are otherwise never retried;
@@ -365,7 +405,8 @@ export class Http {
         attempt--
         continue
       }
-      if (res.status === 503 && opts.retryOn503Until !== undefined) {
+      // `retries: 0` means no automatic repetition of any kind, this wait included.
+      if (res.status === 503 && opts.retryOn503Until !== undefined && this.opts.retries > 0) {
         const waitMs = (err.retryAfter ?? 2) * 1000
         if (Date.now() + waitMs <= opts.retryOn503Until) {
           await sleep(waitMs, opts.signal)
@@ -380,14 +421,11 @@ export class Http {
     }
   }
 
-  private async parseBody(res: Response): Promise<unknown> {
-    const ct = res.headers.get('content-type') ?? ''
+  /** The body as received (`text`) and decoded (`parsed`: JSON when it is JSON, else the text). */
+  private async parseBody(res: Response): Promise<{ parsed: unknown; text: string }> {
     const text = await res.text()
-    if (!text) return undefined
-    if (ct.includes('json')) {
-      try { return JSON.parse(text) } catch { return text }
-    }
-    try { return JSON.parse(text) } catch { return text }
+    if (!text) return { parsed: undefined, text }
+    try { return { parsed: JSON.parse(text), text } } catch { return { parsed: text, text } }
   }
 }
 
@@ -397,7 +435,7 @@ export class Http {
  * `SbBoxConnectionError` (`ResultUnknownError` for a `sent` call), and an abort of the
  * request's signal — the body deadline — as a timeout.
  */
-function guardBody(res: Response, signal: AbortSignal, release: () => void, what: string, timeoutMsg: string, sent?: boolean): Response {
+function guardBody(res: Response, signal: AbortSignal, release: () => void, what: string, timeoutMsg: string, sent?: boolean, secrets?: readonly (string | undefined)[]): Response {
   const reader = res.body!.getReader()
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -407,7 +445,7 @@ function guardBody(res: Response, signal: AbortSignal, release: () => void, what
       } catch (e) {
         release()
         const msg = signal.aborted ? timeoutMsg : e instanceof Error ? e.message : String(e)
-        controller.error(transportError(`${what}: ${redact(msg)}`, e, sent))
+        controller.error(transportError(`${what}: ${redact(msg)}`, e, sent, secrets))
         return
       }
       if (chunk.done) {
@@ -437,4 +475,33 @@ export function ensureStringMap(name: string, m?: Record<string, unknown>): Reco
     }
   }
   return m as Record<string, string>
+}
+
+/** A lifetime in seconds as it goes on the wire: the caller's number, unchanged; `NaN` and infinities are refused. */
+export function lifetime(name: string, seconds: number): number {
+  if (typeof seconds === 'number' && !Number.isFinite(seconds)) throw new RangeError(`${name} must be a finite number of seconds`)
+  return seconds
+}
+
+/** The id a handle is made from: refused client-side when empty. */
+export function needId(name: string, value: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} must be a non-empty string`)
+  return value
+}
+
+/** `rows` (copied) with the answer's envelope attached as non-enumerable `hasMore` and `raw`. */
+export function listResult<T>(rows: T[] | undefined | null, hasMore: boolean, raw: unknown): T[] & { readonly hasMore: boolean; readonly raw: unknown } {
+  const out = Array.isArray(rows) ? [...rows] : []
+  Object.defineProperties(out, {
+    hasMore: { value: hasMore, enumerable: false, writable: false, configurable: true },
+    raw: { value: raw, enumerable: false, writable: false, configurable: true },
+  })
+  return out as T[] & { readonly hasMore: boolean; readonly raw: unknown }
+}
+
+/** The rows and envelope of a listing answered as `{ [key]: rows, hasMore? }` or as a bare array. */
+export function listOf<T>(data: unknown, key: string): T[] & { readonly hasMore: boolean; readonly raw: unknown } {
+  if (Array.isArray(data)) return listResult<T>(data as T[], false, data)
+  const o = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
+  return listResult<T>(o[key] as T[] | undefined, Boolean(o.hasMore), data)
 }

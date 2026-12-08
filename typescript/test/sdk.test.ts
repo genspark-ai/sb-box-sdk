@@ -140,8 +140,10 @@ describe('sandbox lifecycle', () => {
   it('already-frozen shape is handled', async () => {
     mock.state.freezeMode = 'already'
     const s = await sb.sandboxes.get('sbx-1')
+    mock.state.requests.length = 0
     await s.freeze()
     expect(s.state).toBe('frozen')
+    expect(mock.state.requests.map((r) => r.method)).toEqual(['POST', 'GET']) // 0.3: the record is read once
   })
 
   it('resume / rollback / setTimeout / reset / metrics', async () => {
@@ -252,13 +254,14 @@ describe('commands', () => {
     expect(last().json).toEqual({ pid: 4242, data: 'x' })
   })
 
-  it('connect on a reaped command yields nothing', async () => {
+  it('connect on a command stream that does not exist is NotFoundError (0.3)', async () => {
     const s = await sb.sandboxes.get('sbx-1')
     const bg = await s.commands.start(['x'])
     const gone = Object.create(Object.getPrototypeOf(bg), Object.getOwnPropertyDescriptors(bg))
     Object.defineProperty(gone, 'execId', { value: 'bg-gone' })
-    const out = []
-    for await (const e of gone.connect()) out.push(e)
+    const out: unknown[] = []
+    const e = await (async () => { for await (const ev of gone.connect()) out.push(ev) })().catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(NotFoundError)
     expect(out).toEqual([])
   })
 })

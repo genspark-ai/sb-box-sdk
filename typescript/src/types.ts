@@ -66,7 +66,48 @@ export interface Template {
   [k: string]: unknown
 }
 
-export interface TemplateBuildOptions {
+/** Top-level JSON fields added to a request body the SDK builds (0.3). */
+export type ExtraBody = Record<string, unknown>
+
+/** Query parameters added to a request (0.3). Values are sent as text; `null` / `undefined` leaves the parameter out. */
+export type ExtraQuery = Record<string, string | number | boolean | null | undefined>
+
+/**
+ * Pass-through for what the SDK does not model yet. Neither changes the request budget, the
+ * retries of the call, or how the answer is read.
+ */
+export interface PassThroughOptions {
+  /**
+   * Extra top-level fields for the JSON body. A shallow merge: on a key the SDK also sets, your
+   * value wins (the whole value). Nothing in it is validated, renamed or dropped; `null` is
+   * sent as JSON `null`. A call that sends no body still sends none when this is absent or empty.
+   */
+  extraBody?: ExtraBody
+  /**
+   * Extra query parameters; your key wins over one the SDK sets. Numbers and strings are sent
+   * as text, booleans as `true` / `false`; `null` / `undefined` leaves the parameter out.
+   */
+  extraQuery?: ExtraQuery
+}
+
+/** `extraQuery` on the two `list()` calls. */
+export interface ListOptions {
+  extraQuery?: ExtraQuery
+}
+
+/**
+ * What `sandboxes.list()`, `templates.list()` and `metrics()` return: the array of rows — length,
+ * indexing, iteration, `JSON.stringify` and equality are those of a plain array — that also
+ * carries the answer's envelope as two non-enumerable properties.
+ */
+export type ListResult<T> = T[] & {
+  /** The answer's `hasMore`; `false` when the answer has none. */
+  readonly hasMore: boolean
+  /** The decoded answer exactly as received (the whole object, or the array for a bare one). */
+  readonly raw: unknown
+}
+
+export interface TemplateBuildOptions extends PassThroughOptions {
   name?: string
   image?: string
   dockerfile?: string
@@ -78,6 +119,8 @@ export interface TemplateBuildOptions {
   region?: string
   logPaths?: string[]
   description?: string
+  /** Seconds the build request may take (default 120). Not sent to the server. */
+  requestTimeout?: number
 }
 
 export interface TemplateBuild {
@@ -100,7 +143,7 @@ export interface Grant {
   [k: string]: unknown
 }
 
-export interface GrantOptions {
+export interface GrantOptions extends PassThroughOptions {
   perm?: Permission
   expiresAt?: string
   reason?: string
@@ -114,11 +157,11 @@ export interface NetworkOptions {
   maskRequestHost?: boolean
 }
 
-export interface CreateSandboxOptions {
+export interface CreateSandboxOptions extends PassThroughOptions {
   /** Template name; defaults to `"base"` when neither name nor id is given. */
   template?: string
   templateId?: string
-  /** Lifetime in seconds. 0 / omitted = no deadline. */
+  /** Lifetime in seconds, sent as given (fractions allowed). 0 / omitted = no deadline. */
   timeout?: number
   onTimeout?: 'freeze' | 'kill'
   metadata?: Record<string, string>
@@ -132,8 +175,52 @@ export interface CreateSandboxOptions {
 
 /** `requestTimeout` on the calls that start or restart a sandbox. */
 export interface RequestTimeoutOption {
-  /** Seconds each request of this call may take (default 120). */
+  /** Seconds each request of this call may take (default 120). Never sent to the server. */
   requestTimeout?: number
+}
+
+/** `waitOnBusy` on `clone`, `reset` and `migrate`. */
+export interface WaitOnBusyOption {
+  /**
+   * Wait out a `503` + `Retry-After` answer and repeat the request (default `true`). `false`:
+   * the first `503` is thrown at once as `ServerError` with `retryAfter`, after exactly one
+   * request. A client made with `retries: 0` never waits either.
+   */
+  waitOnBusy?: boolean
+}
+
+/** Options of `freeze`: `timeout` / `interval` bound the wait for `frozen`; `requestTimeout` the freeze request itself (default 120 s). */
+export interface FreezeOptions extends WaitOptions, RequestTimeoutOption, PassThroughOptions {
+  /** Poll until the sandbox is `frozen` (default `true`). */
+  wait?: boolean
+}
+
+export interface ResumeOptions extends RequestTimeoutOption, PassThroughOptions {
+  /** The sandbox's new lifetime in seconds, sent as given (fractions allowed). */
+  timeout?: number
+}
+
+export interface RollbackOptions extends RequestTimeoutOption, PassThroughOptions {
+  /** Save point to restore; 0 (default) = the newest. */
+  version?: number
+  /** The sandbox's new lifetime in seconds, sent as given (fractions allowed). */
+  timeout?: number
+}
+
+export interface CloneOptions extends RequestTimeoutOption, WaitOnBusyOption, PassThroughOptions {
+  version?: number
+  metadata?: Record<string, string>
+  /** Seconds to keep retrying while the server answers 503 + Retry-After (default 120). */
+  timeout?: number
+}
+
+export interface ResetOptions extends RequestTimeoutOption, WaitOnBusyOption, PassThroughOptions {
+  /** Seconds to keep retrying while the server answers 503 + Retry-After (default 120). */
+  timeout?: number
+}
+
+export interface GrowDiskOptions extends RequestTimeoutOption, PassThroughOptions {
+  apply?: 'now' | 'later'
 }
 
 /**
@@ -163,7 +250,7 @@ export interface Migration {
 }
 
 /** Target of `migrate`: the template's id or its name, exactly one. */
-export interface MigrateOptions extends RequestTimeoutOption {
+export interface MigrateOptions extends RequestTimeoutOption, WaitOnBusyOption, PassThroughOptions {
   templateId?: string
   /** Template name. */
   template?: string
@@ -233,12 +320,17 @@ export interface MetricPoint {
   [k: string]: unknown
 }
 
-export interface ExecOptions {
+export interface ExecOptions extends PassThroughOptions {
   cwd?: string
   envVars?: Record<string, string>
   user?: string
   /** Seconds, default 60, max 600. */
   timeout?: number
+  /**
+   * Seconds the request may take (default: `timeout` + 30). Never sent to the server; when it
+   * is shorter than `timeout` the request ends first, with `ResultUnknownError`.
+   */
+  requestTimeout?: number
 }
 
 /** Receives one output chunk; may return a promise, which is awaited before the next chunk. */
@@ -272,17 +364,22 @@ export interface ExecEvent {
 }
 
 export interface ConnectOptions {
-  /** Re-attach after this sequence id (the last `seq` you processed); omit to start from the beginning. */
+  /**
+   * Re-attach after this sequence id (the last `seq` you processed). `0` is a position too: from
+   * the first event. Omit it to send no position.
+   */
   fromSeq?: number
 }
 
-export interface RunCodeOptions {
+export interface RunCodeOptions extends PassThroughOptions {
   language?: string
   contextId?: string
   envVars?: Record<string, string>
   /** Seconds, default 60, max 540. */
   timeout?: number
   images?: 'base64' | 'omit'
+  /** Seconds the request may take (default: `timeout` + 30). Never sent to the server. */
+  requestTimeout?: number
 }
 
 export interface CodeError {
@@ -301,10 +398,12 @@ export interface CodeResult {
   [k: string]: unknown
 }
 
-export interface StartCommandOptions {
+export interface StartCommandOptions extends PassThroughOptions {
   cwd?: string
   envVars?: Record<string, string>
   user?: string
+  /** Seconds the start request may take (default 120). Never sent to the server. */
+  requestTimeout?: number
 }
 
 export interface ProcessInfo {
@@ -363,6 +462,9 @@ export interface PtyOptions {
   cwd?: string
   envVars?: Record<string, string>
 }
+
+/** Options of `pty.open`: the terminal, plus the request budget (default 120 s) and pass-through fields. */
+export interface PtyOpenOptions extends PtyOptions, RequestTimeoutOption, PassThroughOptions {}
 
 export interface PtyEvent {
   kind: 'data' | 'exit'

@@ -1,7 +1,10 @@
 package sbbox
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -156,7 +159,8 @@ type CreateOptions struct {
 	TemplateID string
 	// Region is where a template name is looked up ("" = the default region).
 	Region string
-	// Timeout in seconds; 0 = no deadline.
+	// Timeout in seconds; 0 = no deadline. For a lifetime with a fraction
+	// pass the WithLifetime option to Create.
 	Timeout int
 	// OnTimeout is "freeze" (default) or "kill".
 	OnTimeout string
@@ -164,19 +168,91 @@ type CreateOptions struct {
 	EnvVars   map[string]string
 	Network   *Network
 	// RequestTimeout is how long the create call itself may take
-	// (0 = 120 s). The context deadline applies as well.
+	// (0 = 120 s). The context deadline applies as well. A WithRequestTimeout
+	// option of the call wins over it.
 	RequestTimeout time.Duration
 }
 
-// CallOption tunes one call of Resume, Rollback, Clone or Reset.
+// CallOption tunes one call. The calls that take them accept all of them; an
+// option that has no meaning for a call (WithLifetime on Exec, WithWaitOnBusy
+// on Resume) is ignored there.
+//
+//   - WithRequestTimeout — how long each request of the call may take.
+//   - WithWaitOnBusy(false) — Clone / Reset / Migrate: no wait on 503.
+//   - WithExtraBody / WithExtraQuery — fields and parameters the SDK does not
+//     model yet.
+//   - WithLifetime — a lifetime with a fraction, on SetTimeout / Resume /
+//     Rollback / Create.
 type CallOption func(*callConfig)
 
-type callConfig struct{ requestTimeout time.Duration }
+type callConfig struct {
+	requestTimeout time.Duration
+	noWaitOnBusy   bool
+	extraBody      map[string]any
+	extraQuery     map[string]any
+	lifetime       *float64
+}
 
-// WithRequestTimeout sets how long each request of the call may take
-// (default 120 s). The context deadline applies as well.
+// WithRequestTimeout sets how long each request of the call may take, in
+// place of the call's default: 120 s for Create, Freeze (the request, not the
+// wait for "frozen"), Resume, Rollback, Clone, Reset, Migrate, GrowDisk,
+// Commands.Start, Pty.Open and Templates.Build; the command's Timeout + 30 s for Exec, ExecStream and
+// RunCode; the client's WithTimeout for the others. It is never sent to the
+// server: a command's own Timeout is unchanged, and a request budget shorter
+// than it simply ends the request first (for Exec / ExecStream / RunCode, a
+// *ResultUnknownError). The context deadline applies as well, and connecting
+// keeps its own bound (WithConnectTimeout). d <= 0 keeps the default.
 func WithRequestTimeout(d time.Duration) CallOption {
 	return func(c *callConfig) { c.requestTimeout = d }
+}
+
+// WithWaitOnBusy(false) turns off the wait of Clone, Reset and Migrate on a
+// 503 + Retry-After: the first 503 is returned at once as a *ServerError with
+// RetryAfter set, after exactly one request. The default (true) repeats the
+// request until it is answered or the context ends.
+func WithWaitOnBusy(wait bool) CallOption {
+	return func(c *callConfig) { c.noWaitOnBusy = !wait }
+}
+
+// WithExtraBody adds top-level fields to the JSON body of the call, for what
+// the SDK does not model yet. The merge is shallow and the caller's key wins
+// over one the SDK sets (the whole value: nested objects are replaced, not
+// merged); nothing is validated or renamed, and a nil value is sent as JSON
+// null. A call that sends no body (Freeze, Reset) still sends none when fields
+// is empty. Several WithExtraBody add up; the later one wins on a shared key.
+func WithExtraBody(fields map[string]any) CallOption {
+	return func(c *callConfig) {
+		for k, v := range fields {
+			if c.extraBody == nil {
+				c.extraBody = map[string]any{}
+			}
+			c.extraBody[k] = v
+		}
+	}
+}
+
+// WithExtraQuery adds query parameters to the call. Values are scalars
+// rendered as text (booleans as true / false); a nil value leaves the
+// parameter out. The caller's key wins over one the SDK sets (such as "state"
+// on a listing).
+func WithExtraQuery(params map[string]any) CallOption {
+	return func(c *callConfig) {
+		for k, v := range params {
+			if c.extraQuery == nil {
+				c.extraQuery = map[string]any{}
+			}
+			c.extraQuery[k] = v
+		}
+	}
+}
+
+// WithLifetime sets the sandbox lifetime of SetTimeout, Resume, Rollback and
+// Create in seconds, in place of their int argument (CreateOptions.Timeout),
+// and is sent as given, fraction included: WithLifetime(1.5) sends 1.5,
+// WithLifetime(300) sends 300, WithLifetime(0) sends 0. NaN and infinities
+// are refused before anything is sent.
+func WithLifetime(seconds float64) CallOption {
+	return func(c *callConfig) { c.lifetime = &seconds }
 }
 
 const bootTimeout = 120 * time.Second
@@ -188,14 +264,86 @@ func bootTimeoutFor(d time.Duration) time.Duration {
 	return bootTimeout
 }
 
-func callTimeout(opts []CallOption) time.Duration {
-	var cfg callConfig
+func newCallConfig(opts []CallOption) *callConfig {
+	cfg := &callConfig{}
 	for _, o := range opts {
 		if o != nil {
-			o(&cfg)
+			o(cfg)
 		}
 	}
-	return bootTimeoutFor(cfg.requestTimeout)
+	return cfg
+}
+
+// apply puts the options of the call on its request: the budget, the extra
+// body fields and query parameters, and whether a 503 is waited out.
+func (cfg *callConfig) apply(spec *requestSpec) error {
+	if cfg.requestTimeout > 0 {
+		spec.timeout = cfg.requestTimeout
+	}
+	body, err := mergeBody(spec.json, cfg.extraBody)
+	if err != nil {
+		return err
+	}
+	spec.json = body
+	spec.query = mergeQuery(spec.query, cfg.extraQuery)
+	if cfg.noWaitOnBusy {
+		spec.honourRetryAfter = false
+	}
+	return nil
+}
+
+// setLifetime writes the "timeout" (a sandbox lifetime, seconds) of a body:
+// the WithLifetime value when there is one, else n — when it is positive, or
+// whatever it is with always.
+func (cfg *callConfig) setLifetime(body map[string]any, n int, always bool) error {
+	if cfg.lifetime != nil {
+		f := *cfg.lifetime
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.New("sbbox: WithLifetime: a lifetime must be a finite number of seconds")
+		}
+		body["timeout"] = f
+		return nil
+	}
+	if always || n > 0 {
+		body["timeout"] = n
+	}
+	return nil
+}
+
+// Page is a listing with its envelope: the rows, HasMore (the answer's
+// "hasMore"; false when the answer has none) and Raw, the answer exactly as
+// received — the whole object, or the array when the server answers a bare
+// one.
+type Page[T any] struct {
+	Items   []T
+	HasMore bool
+	Raw     json.RawMessage
+}
+
+// decodePage reads a listing answer: an object holding the rows under key
+// (and maybe "hasMore"), or a bare array of rows.
+func decodePage[T any](raw json.RawMessage, key string) (*Page[T], error) {
+	page := &Page[T]{Raw: append(json.RawMessage(nil), raw...)}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return page, nil
+	}
+	if trimmed[0] == '[' {
+		return page, decode(trimmed, &page.Items)
+	}
+	var env map[string]json.RawMessage
+	if err := decode(trimmed, &env); err != nil {
+		return nil, err
+	}
+	if rows, ok := env[key]; ok {
+		if err := decode(rows, &page.Items); err != nil {
+			return nil, err
+		}
+	}
+	if more, ok := env["hasMore"]; ok {
+		_ = json.Unmarshal(more, &page.HasMore)
+	}
+	return page, nil
 }
 
 // GrowDiskOptions are the optional inputs of GrowDisk.
@@ -225,7 +373,8 @@ type MigrateOptions struct {
 	TemplateID string
 	Template   string
 	// RequestTimeout is how long each request of the call may take
-	// (0 = 120 s). The context deadline applies as well.
+	// (0 = 120 s). The context deadline applies as well. A WithRequestTimeout
+	// option of the call wins over it.
 	RequestTimeout time.Duration
 }
 
@@ -363,8 +512,13 @@ type ResultOptions struct {
 	// OnStdout / OnStderr are called with each chunk as it arrives.
 	OnStdout func(string)
 	OnStderr func(string)
-	// FromSeq re-attaches after this sequence id (0 = from the beginning).
+	// FromSeq re-attaches after this sequence id. 0 sends no position (the
+	// server's default); set FromStart to ask for the first event on.
 	FromSeq int64
+	// FromStart asks for the stream from its first event (from_seq=0). It is
+	// what FromSeq cannot say, its zero value meaning "no position"; FromSeq
+	// wins when it is positive.
+	FromStart bool
 }
 
 // WriteOptions are the optional inputs of Files.WriteStream.

@@ -1,11 +1,12 @@
 import { SbBoxError } from './errors.js'
-import { ensureStringMap, env, Http, resolveBaseUrl, userAgent, type OutgoingRequest, type PoolLimits } from './http.js'
+import { ensureStringMap, env, Http, lifetime, listOf, needId, resolveBaseUrl, userAgent, type OutgoingRequest, type PoolLimits } from './http.js'
 import { OidcAuth, type OidcTokenSource } from './oidc.js'
 import { Sandbox } from './sandbox.js'
 import { Templates } from './templates.js'
 import type {
-  CreateSandboxOptions, Grant, GrantOptions, Limits, ListState, MetricPoint, MigrateOptions, Migration, Regions,
-  RequestTimeoutOption, ResourceUpdate, SandboxInfo, SandboxSummary, Usage, WaitOptions,
+  CloneOptions, CreateSandboxOptions, FreezeOptions, Grant, GrantOptions, GrowDiskOptions, Limits, ListOptions, ListResult,
+  ListState, MetricPoint, MigrateOptions, Migration, PassThroughOptions, Regions, ResetOptions, ResourceUpdate,
+  ResumeOptions, RollbackOptions, SandboxInfo, SandboxSummary, Usage,
 } from './types.js'
 
 export interface SbBoxOptions {
@@ -15,7 +16,11 @@ export interface SbBoxOptions {
   baseUrl?: string
   /** Default request timeout in seconds (60). */
   timeout?: number
-  /** Retries after the first attempt for reads and idempotent lifecycle calls (3). Set 0 to disable. */
+  /**
+   * Retries after the first attempt for reads and idempotent lifecycle calls (3). `0` means no
+   * automatic repetition of any kind: no retry, and no wait on `503` + `Retry-After` in
+   * `clone` / `reset` / `migrate` — every call sends exactly one request.
+   */
   retries?: number
   /** Appended to the User-Agent, e.g. your app name. */
   userAgentSuffix?: string
@@ -58,7 +63,7 @@ export class Sandboxes {
     const json: Record<string, unknown> = {}
     if (opts.templateId) json.templateId = opts.templateId
     else json.templateName = opts.template ?? 'base'
-    if (opts.timeout !== undefined) json.timeout = opts.timeout
+    if (opts.timeout !== undefined) json.timeout = lifetime('timeout', opts.timeout)
     if (opts.onTimeout) json.lifecycle = { onTimeout: opts.onTimeout }
     const md = ensureStringMap('metadata', opts.metadata)
     if (md) json.metadata = md
@@ -66,15 +71,20 @@ export class Sandboxes {
     if (ev) json.envVars = ev
     if (opts.network) json.network = opts.network
     if (opts.region) json.region = opts.region
-    const info = await this.http.request<SandboxInfo>('/sandboxes', { method: 'POST', json, timeout: opts.requestTimeout ?? 120 })
+    const info = await this.http.request<SandboxInfo>('/sandboxes', {
+      method: 'POST', json, timeout: opts.requestTimeout ?? 120, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+    })
     return new Sandbox(this.http, info)
   }
 
-  /** Compact rows. `state` filters (one or many); omitted = every live state. */
-  async list(state?: ListState | ListState[]): Promise<SandboxSummary[]> {
+  /**
+   * Compact rows. `state` filters (one or many); omitted = every live state. The array also
+   * carries the answer's envelope: `hasMore` and `raw` (non-enumerable).
+   */
+  async list(state?: ListState | ListState[], opts: ListOptions = {}): Promise<ListResult<SandboxSummary>> {
     const s = state === undefined ? undefined : Array.isArray(state) ? state.join(',') : state
-    const r = await this.http.request<{ sandboxes: SandboxSummary[] }>('/sandboxes', { query: { state: s }, retry: true })
-    return r.sandboxes ?? []
+    const r = await this.http.request<unknown>('/sandboxes', { query: { state: s }, extraQuery: opts.extraQuery, retry: true })
+    return listOf<SandboxSummary>(r, 'sandboxes')
   }
 
   async shared(): Promise<Sandbox[]> {
@@ -90,23 +100,36 @@ export class Sandboxes {
   /** Alias of `get()`. */
   connect(sandboxId: string): Promise<Sandbox> { return this.get(sandboxId) }
 
-  private handle(id: string): Sandbox {
-    return new Sandbox(this.http, { id, state: 'unknown' })
+  /**
+   * A handle for a sandbox whose id you already hold. Synchronous: no request is made.
+   *
+   * It is the handle `get()` returns, minus the record: `id` is set, `state` is `'unknown'`,
+   * every other record field is `undefined` (`versions` / `metadata` empty, `portUrl()` throws)
+   * until `refresh()` — or a lifecycle call that answers the record (`freeze`, `resume`,
+   * `rollback`, `reset`, `growDisk`, `migrate`) — fills them in. Everything else works at once:
+   * `exec`, `execStream`, `runCode`, `files`, `commands`, `pty`, the lifecycle calls, metrics,
+   * grants, `kill`. The id is not checked: an unknown or killed sandbox shows as `NotFoundError`
+   * on the first call that reaches the API. Nothing but the id is needed to address a sandbox,
+   * whatever its region.
+   */
+  ref(sandboxId: string): Sandbox {
+    return new Sandbox(this.http, { id: needId('sandboxId', sandboxId), state: 'unknown' })
   }
 
-  async kill(sandboxId: string): Promise<void> { return this.handle(sandboxId).kill() }
-  async freeze(sandboxId: string, opts: { wait?: boolean } & WaitOptions = {}): Promise<Sandbox> { return this.handle(sandboxId).freeze(opts) }
-  async resume(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).resume(opts) }
-  async rollback(sandboxId: string, opts: { version?: number; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).rollback(opts) }
-  async clone(sandboxId: string, opts: { version?: number; metadata?: Record<string, string>; timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).clone(opts) }
-  async setTimeout(sandboxId: string, seconds: number): Promise<void> { return this.handle(sandboxId).setTimeout(seconds) }
-  async reset(sandboxId: string, opts: { timeout?: number } & RequestTimeoutOption = {}): Promise<Sandbox> { return this.handle(sandboxId).reset(opts) }
-  async growDisk(sandboxId: string, diskSizeGB: number, opts: { apply?: 'now' | 'later' } = {}): Promise<ResourceUpdate> { return this.handle(sandboxId).growDisk(diskSizeGB, opts) }
-  async migrate(sandboxId: string, opts: MigrateOptions): Promise<Migration> { return this.handle(sandboxId).migrate(opts) }
-  async metrics(sandboxId: string, opts: { start?: number; end?: number } = {}): Promise<MetricPoint[]> { return this.handle(sandboxId).metrics(opts) }
-  async grant(sandboxId: string, userId: string, opts: GrantOptions = {}): Promise<Grant> { return this.handle(sandboxId).grant(userId, opts) }
-  async grants(sandboxId: string): Promise<Grant[]> { return this.handle(sandboxId).grants() }
-  async revoke(sandboxId: string, userId: string): Promise<void> { return this.handle(sandboxId).revoke(userId) }
+  // By-id forms: each takes every option of the handle method of the same name.
+  async kill(sandboxId: string): Promise<void> { return this.ref(sandboxId).kill() }
+  async freeze(sandboxId: string, opts: FreezeOptions = {}): Promise<Sandbox> { return this.ref(sandboxId).freeze(opts) }
+  async resume(sandboxId: string, opts: ResumeOptions = {}): Promise<Sandbox> { return this.ref(sandboxId).resume(opts) }
+  async rollback(sandboxId: string, opts: RollbackOptions = {}): Promise<Sandbox> { return this.ref(sandboxId).rollback(opts) }
+  async clone(sandboxId: string, opts: CloneOptions = {}): Promise<Sandbox> { return this.ref(sandboxId).clone(opts) }
+  async setTimeout(sandboxId: string, seconds: number, opts: PassThroughOptions = {}): Promise<void> { return this.ref(sandboxId).setTimeout(seconds, opts) }
+  async reset(sandboxId: string, opts: ResetOptions = {}): Promise<Sandbox> { return this.ref(sandboxId).reset(opts) }
+  async growDisk(sandboxId: string, diskSizeGB: number, opts: GrowDiskOptions = {}): Promise<ResourceUpdate> { return this.ref(sandboxId).growDisk(diskSizeGB, opts) }
+  async migrate(sandboxId: string, opts: MigrateOptions): Promise<Migration> { return this.ref(sandboxId).migrate(opts) }
+  async metrics(sandboxId: string, opts: { start?: number; end?: number } = {}): Promise<ListResult<MetricPoint>> { return this.ref(sandboxId).metrics(opts) }
+  async grant(sandboxId: string, userId: string, opts: GrantOptions = {}): Promise<Grant> { return this.ref(sandboxId).grant(userId, opts) }
+  async grants(sandboxId: string): Promise<Grant[]> { return this.ref(sandboxId).grants() }
+  async revoke(sandboxId: string, userId: string): Promise<void> { return this.ref(sandboxId).revoke(userId) }
 }
 
 /** Entry point: `const sbbox = new SbBox({ apiKey })`. */

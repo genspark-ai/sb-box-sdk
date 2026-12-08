@@ -124,7 +124,8 @@ def test_long_running_calls_use_the_long_pool() -> None:
 def test_pool_wait_has_its_own_short_budget(api: MockAPI) -> None:
     c = _client(api)
     sb = c.sandboxes.create(request_timeout=200)
-    assert _timeouts(api.last) == {"connect": 200, "read": 200, "write": 200, "pool": 15.0}
+    # 0.3: the budget of a call no longer widens the connect timeout (the client's, 10 s).
+    assert _timeouts(api.last) == {"connect": 10, "read": 200, "write": 200, "pool": 15.0}
     sb.commands.start("sleep 1").wait()
     assert _timeouts(api.last)["read"] is None and _timeouts(api.last)["pool"] == 15.0
     c2 = _client(api, pool_timeout=3)

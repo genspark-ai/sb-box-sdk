@@ -16,6 +16,11 @@ for (const [name, mod] of [['cjs', cjs], ['esm', esm]]) {
 const seen = []
 const server = createServer((req, res) => {
   seen.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] })
+  if (req.url.includes('/sandboxes/sbx-moved')) {
+    // A redirect to this same server: following it would show up as one more request.
+    res.writeHead(307, { location: `http://${req.headers.host}/api/sb-box/v1/followed`, 'x-request-id': 'req-307' })
+    return res.end()
+  }
   res.writeHead(200, { 'content-type': 'application/json' })
   res.end(JSON.stringify({ plan: 'free', limits: {}, usage: {} }))
 })
@@ -32,7 +37,20 @@ try {
     assert.ok(request.url.endsWith('/limits'), request.url)
     assert.equal(request.key, 'gsk-smoke')
   }
+  // The runtime's own fetch on this Node version: a handle by id sends nothing, a redirect is
+  // not followed and is raised with the response's status, headers and body.
+  for (const mod of [cjs, esm]) {
+    seen.length = 0
+    const sandbox = new mod.SbBox({ apiKey: 'gsk-smoke', baseUrl }).sandboxes.ref('sbx-moved')
+    assert.equal(seen.length, 0)
+    const error = await sandbox.refresh().then(() => undefined, (e) => e)
+    assert.ok(error instanceof mod.SbBoxError, 'a 3xx is an SbBoxError')
+    assert.equal(error.status, 307)
+    assert.ok(error.headers.get('Location').endsWith('/followed'))
+    assert.equal(error.body, '')
+    assert.equal(seen.length, 1, 'the redirect was not followed and not retried')
+  }
 } finally {
   server.close()
 }
-console.log(`dist ok on Node ${process.versions.node}: cjs + esm load, one request each`)
+console.log(`dist ok on Node ${process.versions.node}: cjs + esm load, one request each, redirects not followed`)

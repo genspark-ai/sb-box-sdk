@@ -7,7 +7,7 @@ from typing import Optional
 
 import httpx
 
-from ._client import DEFAULT_POOL_TIMEOUT, _AsyncHTTP, _Core, _SyncHTTP
+from ._client import DEFAULT_CONNECT_TIMEOUT, DEFAULT_POOL_TIMEOUT, _AsyncHTTP, _Core, _SyncHTTP
 from .oidc import OidcAuth, TokenSource
 from .sandboxes import AsyncSandboxes, Sandboxes
 from .templates import AsyncTemplates, Templates
@@ -40,6 +40,11 @@ class Client:
     an ``httpx.Auth`` run on every request (for example to refresh a credential). ``transport`` /
     ``long_transport`` replace the pools altogether: you own pooling then, the SDK sets no limit
     (and refuses ``limits`` / ``long_limits`` next to them).
+
+    Budgets: ``timeout`` is the budget of a call that has none of its own; ``connect_timeout``
+    (10 s) bounds connecting on every call and is never widened by a call's budget (a per-call
+    ``request_timeout``, a command timeout). ``retries=0`` turns off every automatic repetition:
+    the retries of reads and idempotent calls and the wait on ``503`` of reset / clone / migrate.
     """
 
     def __init__(
@@ -57,6 +62,7 @@ class Client:
         limits: Optional[httpx.Limits] = None,
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT,
     ) -> None:
         _check_pools(transport, long_transport, limits, long_limits)
         self._core = _Core(
@@ -67,6 +73,7 @@ class Client:
             user_agent_suffix,
             default_headers=default_headers,
             pool_timeout=pool_timeout,
+            connect_timeout=connect_timeout,
         )
         self._http = _SyncHTTP(
             self._core,
@@ -94,6 +101,7 @@ class Client:
         limits: Optional[httpx.Limits] = None,
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT,
     ) -> Client:
         """A client that needs no stored key: it trades an OIDC token for a short-lived one.
 
@@ -121,6 +129,7 @@ class Client:
             limits=limits,
             long_limits=long_limits,
             pool_timeout=pool_timeout,
+            connect_timeout=connect_timeout,
         )
 
     @property
@@ -169,6 +178,7 @@ class AsyncClient:
         limits: Optional[httpx.Limits] = None,
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT,
     ) -> None:
         _check_pools(transport, long_transport, limits, long_limits)
         self._core = _Core(
@@ -179,6 +189,7 @@ class AsyncClient:
             user_agent_suffix,
             default_headers=default_headers,
             pool_timeout=pool_timeout,
+            connect_timeout=connect_timeout,
         )
         self._http = _AsyncHTTP(
             self._core,
@@ -206,6 +217,7 @@ class AsyncClient:
         limits: Optional[httpx.Limits] = None,
         long_limits: Optional[httpx.Limits] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT,
     ) -> AsyncClient:
         """A client that needs no stored key: it trades an OIDC token for a short-lived one.
 
@@ -233,6 +245,7 @@ class AsyncClient:
             limits=limits,
             long_limits=long_limits,
             pool_timeout=pool_timeout,
+            connect_timeout=connect_timeout,
         )
 
     @property

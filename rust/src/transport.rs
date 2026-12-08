@@ -7,13 +7,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use rand::Rng;
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::error::{redact, Error, Result};
+use crate::error::{redact, retry_after_of, Error, Result, Secrets};
 use crate::oidc::OidcAuth;
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://www.genspark.ai/api/sb-box/v1";
@@ -23,7 +24,7 @@ pub(crate) const USER_AGENT: &str = concat!(
     " (+https://www.genspark.ai/sb-box/docs)"
 );
 /// Request timeout of the calls that boot a sandbox (create, resume, rollback, clone, reset,
-/// migrate) unless overridden per call.
+/// migrate) or start a process in one (commands start, pty open) unless overridden per call.
 pub(crate) const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout of calls that block for as long as the server does (wait / connect streams).
 pub(crate) const NO_DEADLINE: Duration = Duration::from_secs(24 * 3600);
@@ -35,8 +36,128 @@ pub(crate) enum Retry {
     Never,
     /// Up to `retries` attempts on connection errors and 502/503/504 with jittered backoff.
     Idempotent,
-    /// 503 honours `Retry-After` (default 2 s) until the call deadline.
+    /// 503 honours `Retry-After` (default 2 s) until the call deadline — unless the client
+    /// was built with `retries(0)`, which repeats nothing.
     HonourRetryAfter,
+}
+
+/// What a caller set for one call through the `with_*` methods of [`crate::Sandboxes`],
+/// [`crate::Sandbox`] and [`crate::Templates`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CallOpts {
+    /// Replaces the request timeout of the calls that take one.
+    pub request_timeout: Option<Duration>,
+    /// `with_wait_on_busy(false)`: a `503` of clone / reset / migrate is returned at once.
+    pub no_wait_on_busy: bool,
+    /// Top-level JSON fields merged over the body the SDK builds.
+    pub extra_body: Option<Value>,
+    /// Query parameters merged over the ones the SDK sets.
+    pub extra_query: Vec<(String, String)>,
+    /// A lifetime in seconds, sent as given.
+    pub lifetime: Option<f64>,
+}
+
+impl CallOpts {
+    /// What a handle made by a service keeps: the request timeout, nothing else.
+    pub fn inherited(&self) -> Self {
+        Self {
+            request_timeout: self.request_timeout,
+            ..Self::default()
+        }
+    }
+
+    /// The request timeout of a call whose default is `default`.
+    pub fn timeout(&self, default: Duration) -> Duration {
+        self.request_timeout.unwrap_or(default)
+    }
+
+    /// The retry class of clone / reset / migrate.
+    pub fn busy(&self) -> Retry {
+        if self.no_wait_on_busy {
+            Retry::Never
+        } else {
+            Retry::HonourRetryAfter
+        }
+    }
+
+    /// The lifetime to send, when one was set; `NaN` and infinities are refused.
+    pub fn lifetime(&self) -> Result<Option<f64>> {
+        match self.lifetime {
+            Some(s) if !s.is_finite() => Err(Error::Config(format!(
+                "a lifetime must be a finite number of seconds, not {s}"
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// The caller's extra fields, when there are any.
+    fn extra(&self) -> Result<Option<&serde_json::Map<String, Value>>> {
+        match &self.extra_body {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(o)) if o.is_empty() => Ok(None),
+            Some(Value::Object(o)) => Ok(Some(o)),
+            Some(_) => Err(Error::Config(
+                "extra_body must be a JSON object of top-level fields".into(),
+            )),
+        }
+    }
+
+    /// The JSON body of a call: what the SDK built with the caller's extra fields merged
+    /// over it (a shallow merge of top-level keys; the caller's value wins). Without extra
+    /// fields the bytes are exactly what the SDK builds.
+    pub fn body(&self, built: &impl Serialize) -> Result<Vec<u8>> {
+        let Some(extra) = self.extra()? else {
+            return serde_json::to_vec(built).map_err(Error::transport);
+        };
+        let mut body = match serde_json::to_value(built).map_err(Error::transport)? {
+            Value::Object(o) => o,
+            _ => Default::default(),
+        };
+        for (k, v) in extra {
+            body.insert(k.clone(), v.clone());
+        }
+        serde_json::to_vec(&body).map_err(Error::transport)
+    }
+
+    /// The body of a call that sends none: still none without extra fields.
+    pub fn body_or_none(&self) -> Result<Option<Vec<u8>>> {
+        match self.extra()? {
+            Some(extra) => serde_json::to_vec(extra)
+                .map(Some)
+                .map_err(Error::transport),
+            None => Ok(None),
+        }
+    }
+
+    /// `path` with the caller's extra query parameters merged in: a parameter the SDK set
+    /// under the same name is replaced. Without extra parameters the path is unchanged.
+    pub fn path(&self, path: &str) -> String {
+        if self.extra_query.is_empty() {
+            return path.to_owned();
+        }
+        let (base, query) = path.split_once('?').unwrap_or((path, ""));
+        let replaced = |raw: &str| {
+            let name = raw.split('=').next().unwrap_or(raw);
+            let name: String = url::form_urlencoded::parse(name.as_bytes())
+                .next()
+                .map(|(k, _)| k.into_owned())
+                .unwrap_or_default();
+            self.extra_query.iter().any(|(k, _)| *k == name)
+        };
+        let mut parts: Vec<String> = query
+            .split('&')
+            .filter(|raw| !raw.is_empty() && !replaced(raw))
+            .map(str::to_owned)
+            .collect();
+        let enc =
+            |s: &str| -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() };
+        parts.extend(
+            self.extra_query
+                .iter()
+                .map(|(k, v)| format!("{}={}", enc(k), enc(v))),
+        );
+        format!("{base}?{}", parts.join("&"))
+    }
 }
 
 /// How one call is carried: which pool, its timeout and its failure semantics.
@@ -88,6 +209,113 @@ impl Call {
         self
     }
 }
+
+/// The per-call option methods shared by [`crate::Sandboxes`], [`crate::Sandbox`] and
+/// [`crate::Templates`] (each keeps its options in a field `o`).
+macro_rules! call_options {
+    (common) => {
+        /// The same value with `timeout` as the request timeout of the calls that take a
+        /// per-call budget, instead of their defaults: `create`, `freeze` (the request,
+        /// not the wait for `frozen`), `resume`, `rollback`, `clone_sandbox`, `reset`,
+        /// `migrate`, `grow_disk`, `commands().start`, `pty().open` and
+        /// `templates().build` (120 s); `exec`, `exec_stream`, `exec_with` and `run_code`
+        /// (the command's timeout + 30 s). Other calls ignore it.
+        ///
+        /// It replaces that number and nothing else: it is applied per attempt, is never
+        /// sent to the server (a command's own `timeout` is unchanged) and never raises
+        /// the connect timeout. A sandbox handle returned by a call keeps it.
+        ///
+        /// ```no_run
+        /// # async fn demo(client: sbbox::Client) -> sbbox::Result<()> {
+        /// use std::time::Duration;
+        /// let sb = client
+        ///     .sandboxes()
+        ///     .with_request_timeout(Duration::from_secs(300))
+        ///     .create(&sbbox::CreateSandboxRequest::base())
+        ///     .await?;
+        /// # Ok(()) }
+        /// ```
+        pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+            self.o.request_timeout = Some(timeout);
+            self
+        }
+
+        /// The same value with `fields` — a JSON object — merged into the JSON body of
+        /// the calls that take extra fields: `create`, `freeze`, `resume`, `rollback`,
+        /// `clone_sandbox`, `reset`, `migrate`, `grow_disk`, `set_timeout`, `exec`,
+        /// `exec_stream`, `exec_with`, `run_code`, `commands().start`, `pty().open`,
+        /// `templates().build` and `grant`. For what the SDK does not model yet.
+        ///
+        /// A shallow merge of top-level keys: on a key the SDK also sets, yours wins (the
+        /// whole value), and a `null` is sent as `null`. Nothing is validated, renamed or
+        /// dropped. A call that sends no body (`freeze`) still sends none when `fields` is
+        /// empty. Anything but an object (or `null`) fails the call with
+        /// [`Error::Config`](crate::Error::Config). A second call replaces the first; the
+        /// handles a call returns do not keep it.
+        ///
+        /// ```no_run
+        /// # async fn demo(sb: sbbox::Sandbox) -> sbbox::Result<()> {
+        /// let out = sb
+        ///     .clone()
+        ///     .with_extra_body(serde_json::json!({"newField": true}))
+        ///     .exec("make", &sbbox::ExecOptions::default())
+        ///     .await?;
+        /// # Ok(()) }
+        /// ```
+        pub fn with_extra_body(mut self, fields: serde_json::Value) -> Self {
+            self.o.extra_body = Some(fields);
+            self
+        }
+
+        /// The same value with `query` added to the URL of the calls that take extra
+        /// fields (see [`with_extra_body`](Self::with_extra_body)) and of `list` /
+        /// `list_page`. A parameter the SDK sets under the same name (`state` on a
+        /// listing) is replaced by yours. Values are sent as text (`true` / `false` for
+        /// booleans). A second call replaces the first; the handles a call returns do not
+        /// keep it.
+        pub fn with_extra_query<I, K, V>(mut self, query: I) -> Self
+        where
+            I: IntoIterator<Item = (K, V)>,
+            K: Into<String>,
+            V: ToString,
+        {
+            self.o.extra_query = query
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.to_string()))
+                .collect();
+            self
+        }
+    };
+    (lifecycle) => {
+        /// The same value with the wait on a busy answer turned on (the default) or off
+        /// for `clone_sandbox`, `reset` and `migrate`. Those calls wait out a `503` +
+        /// `Retry-After` and send the request again for up to 120 s; with `false` the
+        /// first `503` is returned at once as [`Error::Server`](crate::Error::Server)
+        /// with `retry_after` set, after exactly one request. (A client built with
+        /// `retries(0)` never waits.)
+        pub fn with_wait_on_busy(mut self, wait: bool) -> Self {
+            self.o.no_wait_on_busy = !wait;
+            self
+        }
+
+        /// The same value with `seconds` as the lifetime sent by `set_timeout`, `resume`,
+        /// `rollback` and `create`, instead of their whole-second argument (which is then
+        /// ignored). The number goes on the wire as given — `1.5` as `1.5`, `300.0` as
+        /// `300.0` — never rounded. `NaN` and infinities fail the call with
+        /// [`Error::Config`](crate::Error::Config).
+        ///
+        /// ```no_run
+        /// # async fn demo(sb: sbbox::Sandbox) -> sbbox::Result<()> {
+        /// sb.clone().with_lifetime(1.5).set_timeout(0).await?; // sends {"timeout":1.5}
+        /// # Ok(()) }
+        /// ```
+        pub fn with_lifetime(mut self, seconds: f64) -> Self {
+            self.o.lifetime = Some(seconds);
+            self
+        }
+    };
+}
+pub(crate) use call_options;
 
 /// Hook run on every request just before it is sent.
 pub(crate) type HookFn = dyn Fn(&mut reqwest::Request) -> Result<()> + Send + Sync;
@@ -181,6 +409,8 @@ pub(crate) struct Prepared {
     pub status: StatusCode,
     response: Response,
     permit: OwnedSemaphorePermit,
+    /// The key the request carried: never shown in an error made from the answer.
+    key: String,
 }
 
 impl Prepared {
@@ -203,11 +433,27 @@ impl Prepared {
 
     /// The body parsed as JSON.
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
-        parse(&self.bytes().await.map_err(Error::transport)?)
+        let key = self.key.clone();
+        parse(&self.bytes().await.map_err(Error::transport)?, &key)
     }
 }
 
 impl Transport {
+    /// `text` taken from an answer, safe to put in an error: the client's key and any
+    /// `gsk-…` key are replaced.
+    pub async fn scrub(&self, text: &str) -> String {
+        let key = match &self.auth {
+            Auth::Key(k) => Some(k.clone()),
+            // Never an exchange for this: the key in use is the one the SDK holds, if any.
+            Auth::Oidc(_) => None,
+        };
+        Secrets {
+            key: key.as_deref(),
+            token: None,
+        }
+        .scrub(text)
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!(
             "{}/{}",
@@ -278,12 +524,7 @@ impl Transport {
             match sent {
                 Ok(resp) => {
                     let status = resp.status();
-                    let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER));
-                    let request_id = resp
-                        .headers()
-                        .get("x-request-id")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
+                    let retry_after = retry_after_of(resp.headers());
                     if status.as_u16() == 401 && !renewed && self.auth.renewable() {
                         // A keyless client's key was revoked or expired early: one fresh
                         // exchange, one more try (a `401` means the request was not acted
@@ -304,8 +545,11 @@ impl Transport {
                     let again = match retry {
                         Retry::Never => false,
                         Retry::Idempotent => transient && attempt <= self.retries,
+                        // `retries(0)` repeats nothing: no wait on a busy answer either.
                         Retry::HonourRetryAfter => {
-                            status.as_u16() == 503 && start.elapsed() < call.deadline
+                            status.as_u16() == 503
+                                && self.retries > 0
+                                && start.elapsed() < call.deadline
                         }
                     };
                     if again {
@@ -325,15 +569,18 @@ impl Transport {
                             status,
                             response: resp,
                             permit,
+                            key,
                         });
                     }
+                    // Only 2xx is a result: a redirect that reaches the SDK is an error like
+                    // any other answer, with the response's headers and raw body on it.
+                    let headers = resp.headers().clone();
                     let text = resp.text().await.unwrap_or_default();
-                    return Err(Error::from_response(
-                        status.as_u16(),
-                        &text,
-                        retry_after,
-                        request_id,
-                    ));
+                    let secrets = Secrets {
+                        key: Some(&key),
+                        token: None,
+                    };
+                    return Err(Error::from_http(status.as_u16(), headers, &text, secrets));
                 }
                 Err(e) => {
                     drop(permit);
@@ -366,6 +613,17 @@ impl Transport {
             Some(b) => Some(serde_json::to_vec(b).map_err(Error::transport)?),
             None => None,
         };
+        self.send(method, path, body, call).await
+    }
+
+    /// A JSON call whose body is already serialised.
+    pub async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        call: Call,
+    ) -> Result<T> {
         let prepared = self
             .execute(call, method, path, |mut rb| {
                 if let Some(b) = &body {
@@ -376,6 +634,7 @@ impl Transport {
                 rb
             })
             .await?;
+        let key = prepared.key.clone();
         let bytes = prepared.bytes().await.map_err(|e| {
             let e = Error::transport(e);
             if call.unknown {
@@ -384,7 +643,7 @@ impl Transport {
                 e
             }
         })?;
-        parse(&bytes)
+        parse(&bytes, &key)
     }
 
     /// A short JSON call.
@@ -434,16 +693,21 @@ impl Transport {
     }
 }
 
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+fn parse<T: DeserializeOwned>(bytes: &[u8], key: &str) -> Result<T> {
     if bytes.is_empty() {
         // Allow unit-ish responses (`()` / Value::Null).
         return serde_json::from_slice(b"null").map_err(Error::transport);
     }
+    // The parser's message can quote the body: all of it is redacted.
     serde_json::from_slice(bytes).map_err(|e| {
-        Error::Transport(format!(
+        let secrets = Secrets {
+            key: Some(key),
+            token: None,
+        };
+        Error::Transport(secrets.scrub(&format!(
             "malformed response: {e} (body: {})",
-            redact(&String::from_utf8_lossy(&bytes[..bytes.len().min(200)]))
-        ))
+            String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+        )))
     })
 }
 
@@ -457,11 +721,54 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(base_ms + jitter)
 }
 
-fn parse_retry_after(v: Option<&HeaderValue>) -> Option<Duration> {
-    v?.to_str()
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .map(Duration::from_secs_f64)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(query: &[(&str, &str)]) -> CallOpts {
+        CallOpts {
+            extra_query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..CallOpts::default()
+        }
+    }
+
+    #[test]
+    fn extra_query_is_merged_and_the_callers_key_wins() {
+        assert_eq!(opts(&[]).path("a?state=x,y"), "a?state=x,y");
+        assert_eq!(opts(&[("k", "v w")]).path("a"), "a?k=v+w");
+        assert_eq!(
+            opts(&[("state", "frozen"), ("n", "1")]).path("a?state=x,y&path=%2Ff"),
+            "a?path=%2Ff&state=frozen&n=1"
+        );
+    }
+
+    #[test]
+    fn extra_body_is_a_shallow_merge() {
+        let o = CallOpts {
+            extra_body: Some(serde_json::json!({"a": {"x": 1}, "n": null})),
+            ..CallOpts::default()
+        };
+        let got: Value =
+            serde_json::from_slice(&o.body(&serde_json::json!({"a": {"y": 2}, "b": 1})).unwrap())
+                .unwrap();
+        assert_eq!(got, serde_json::json!({"a": {"x": 1}, "b": 1, "n": null}));
+        assert!(CallOpts::default().body_or_none().unwrap().is_none());
+        let empty = CallOpts {
+            extra_body: Some(serde_json::json!({})),
+            ..CallOpts::default()
+        };
+        assert!(empty.body_or_none().unwrap().is_none());
+        assert_eq!(
+            empty.body(&serde_json::json!({"b": 1})).unwrap(),
+            b"{\"b\":1}"
+        );
+        let bad = CallOpts {
+            extra_body: Some(serde_json::json!([1])),
+            ..CallOpts::default()
+        };
+        assert!(matches!(bad.body(&()), Err(Error::Config(_))));
+    }
 }
