@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import os
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping, Sequence
@@ -16,6 +17,8 @@ from ._client import (
     _SyncHTTP,
     check_metadata,
     compact,
+    merge_body,
+    merge_query,
     normalize_command,
 )
 from ._sse import SSEEvent
@@ -35,6 +38,7 @@ from .types import (
     ExecEvent,
     FileEntry,
     Grant,
+    ListResult,
     MetricPoint,
     Migration,
     NetworkConfig,
@@ -50,9 +54,39 @@ Command = Union[str, Sequence[str]]
 WriteData = Union[bytes, bytearray, memoryview, str, IO[bytes], Iterable[bytes]]
 AsyncWriteData = Union[WriteData, AsyncIterable[bytes]]
 OutputCallback = Callable[[str], Any]
+# ``extra_body`` / ``extra_query``: fields the API accepts that the SDK has no parameter for yet.
+Extra = Optional[Mapping[str, Any]]
+# A lifetime in seconds, sent as given (``300`` stays ``300``, ``1.5`` stays ``1.5``).
+Seconds = Union[int, float]
 # Request budget of the calls that start or restart a sandbox, unless ``request_timeout`` says otherwise.
 _BOOT_TIMEOUT = 120.0
+# How much longer than the command's own timeout an ``exec`` / ``run_code`` request may take.
+_EXEC_MARGIN = 30.0
 _LIST_STATES = {"starting", "running", "freezing", "frozen", "exited", "failed", "unknown", "all"}
+
+
+def _lifetime(seconds: Any) -> Seconds:
+    """A sandbox lifetime as it goes on the wire: the caller's number, unchanged.
+
+    An ``int`` is sent as a JSON integer and a ``float`` as a JSON number with its fraction
+    (``300`` -> ``300``, ``300.0`` -> ``300.0``, ``1.5`` -> ``1.5``): nothing is rounded or
+    truncated. Anything else is converted with ``int()`` as before.
+    """
+    if isinstance(seconds, bool):
+        return int(seconds)
+    if isinstance(seconds, int):
+        return seconds
+    if isinstance(seconds, float):
+        if not math.isfinite(seconds):
+            raise ValueError("a lifetime must be a finite number of seconds")
+        return seconds
+    return int(seconds)
+
+
+def _need_id(kind: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{kind} must be a non-empty string")
+    return value
 
 
 # ---------- body builders shared by sync / async ----------
@@ -61,7 +95,7 @@ _LIST_STATES = {"starting", "running", "freezing", "frozen", "exited", "failed",
 def _create_body(
     template: Optional[str],
     template_id: Optional[str],
-    timeout: Optional[int],
+    timeout: Optional[Seconds],
     on_timeout: Optional[str],
     metadata: Optional[Mapping[str, Any]],
     env_vars: Optional[Mapping[str, str]],
@@ -80,7 +114,7 @@ def _create_body(
     if region:
         body["region"] = region
     if timeout is not None:
-        body["timeout"] = int(timeout)
+        body["timeout"] = _lifetime(timeout)
     if on_timeout:
         body["lifecycle"] = {"onTimeout": on_timeout}
     md = check_metadata(metadata)
@@ -257,6 +291,84 @@ def _boot_timeout(request_timeout: Optional[float]) -> float:
     return _BOOT_TIMEOUT if request_timeout is None else float(request_timeout)
 
 
+def _exec_timeout(timeout: float, request_timeout: Optional[float]) -> float:
+    """Budget of an ``exec`` / ``exec_stream`` / ``run_code`` request: the caller's
+    ``request_timeout``, else the command's timeout plus a fixed margin."""
+    return float(timeout) + _EXEC_MARGIN if request_timeout is None else float(request_timeout)
+
+
+def _start_body(
+    command: Command, cwd: Optional[str], env: Optional[Mapping[str, str]], user: Optional[str]
+) -> Dict[str, Any]:
+    return compact(
+        {
+            "command": normalize_command(command),
+            "cwd": cwd,
+            "envVars": dict(env) if env else None,
+            "user": user,
+        }
+    )
+
+
+def _lifetime_body(timeout: Optional[Seconds], version: Optional[int] = None) -> Dict[str, Any]:
+    return compact(
+        {
+            "version": int(version) if version is not None else None,
+            "timeout": _lifetime(timeout) if timeout is not None else None,
+        }
+    )
+
+
+def _pid_of(rows: Any, sandbox_id: str, exec_id: str) -> int:
+    """The pid of ``exec_id`` in a ``GET /commands`` answer (a handle made by ``ref`` has none)."""
+    for row in rows or []:
+        info = ProcessInfo.from_dict(row)
+        if info.exec_id == exec_id and info.pid:
+            return info.pid
+    raise NotFoundError(f"command {exec_id} is not running in sandbox {sandbox_id}", status=404)
+
+
+class _Download:
+    """Where ``files.download`` writes: a temporary file beside the destination, moved onto it
+    only when the whole file has arrived. A download that fails removes the temporary file and
+    leaves the destination as it was (absent, or its previous content). A destination given as
+    an open file is written directly: it is the caller's to clean up.
+    """
+
+    def __init__(self, dest: Any) -> None:
+        self.final: Optional[str] = None
+        self.tmp: Optional[str] = None
+        if hasattr(dest, "write"):
+            self.f: Any = dest
+            return
+        # Write through a symlink, as opening the path itself would.
+        self.final = os.path.realpath(os.fspath(dest))
+        self.tmp = f"{self.final}.{os.urandom(6).hex()}.part"
+        self.f = open(self.tmp, "xb")
+
+    def commit(self) -> None:
+        if self.tmp is None or self.final is None:
+            return
+        self.f.close()
+        try:
+            # An existing destination keeps its permissions, as a rewrite in place would.
+            os.chmod(self.tmp, os.stat(self.final).st_mode & 0o7777)
+        except OSError:
+            pass
+        os.replace(self.tmp, self.final)
+
+    def abort(self) -> None:
+        if self.tmp is None:
+            return
+        try:
+            self.f.close()
+        finally:
+            try:
+                os.unlink(self.tmp)
+            except OSError:
+                pass
+
+
 def _exec_event(ev: SSEEvent) -> ExecEvent:
     try:
         payload = ev.json()
@@ -285,16 +397,22 @@ def _metrics_params(start: Optional[int], end: Optional[int]) -> Dict[str, Any]:
     )
 
 
-def _list_rows(data: Any) -> List[SandboxSummary]:
+def _list_rows(data: Any) -> ListResult[SandboxSummary]:
     rows = data.get("sandboxes", []) if isinstance(data, dict) else (data or [])
-    return [SandboxSummary.from_dict(r) for r in rows]
+    more = bool(data.get("hasMore", False)) if isinstance(data, dict) else False
+    return ListResult((SandboxSummary.from_dict(r) for r in rows), has_more=more, raw=data)
+
+
+def _metric_rows(data: Any) -> ListResult[MetricPoint]:
+    return ListResult((MetricPoint.from_dict(r) for r in (data or [])), raw=data)
 
 
 # ---------- sync ----------
 
 
 class BackgroundCommand:
-    """A command started with ``sandbox.commands.start``."""
+    """A background command: started with ``sandbox.commands.start``, or addressed by its exec
+    id with ``sandbox.commands.ref(exec_id)`` (no request; ``pid`` is 0 until it is needed)."""
 
     def __init__(self, http: _SyncHTTP, sandbox_id: str, exec_id: str, pid: int) -> None:
         self._http = http
@@ -338,14 +456,24 @@ class BackgroundCommand:
         asks for the exit status. Output produced before this handle attached is only included
         while the server still holds it.
         """
-        for ev in self.connect(from_seq=from_seq):
-            if ev.kind == "stdout" and on_stdout is not None:
-                on_stdout(ev.data)
-            elif ev.kind == "stderr" and on_stderr is not None:
-                on_stderr(ev.data)
+        try:
+            for ev in self.connect(from_seq=from_seq):
+                if ev.kind == "stdout" and on_stdout is not None:
+                    on_stdout(ev.data)
+                elif ev.kind == "stderr" and on_stderr is not None:
+                    on_stderr(ev.data)
+        except NotFoundError:
+            # No stream to follow (any more); ``wait`` says whether the command is known at all.
+            pass
         return CommandResult(stdout=self.stdout, stderr=self.stderr, exit_code=self.wait())
 
     def kill(self, signal: int = 9) -> None:
+        """Signal the command. The API kills by pid: a handle made by ``commands.ref`` without
+        ``pid=`` looks its pid up first (one ``GET /commands``, remembered on the handle) and
+        raises :class:`NotFoundError` when the command is not running."""
+        if not self.pid:
+            rows = self._http.json("GET", f"/sandboxes/{self.sandbox_id}/commands", retry=True)
+            self.pid = _pid_of(rows, self.sandbox_id, self.exec_id)
         self._http.json(
             "POST", f"/sandboxes/{self.sandbox_id}/commands/kill", body={"pid": self.pid, "signal": signal}
         )
@@ -356,21 +484,20 @@ class BackgroundCommand:
         Yields ``stdout`` / ``stderr`` events carrying ``seq``, a ``gap`` event when the server had
         to drop unread output, ``error`` on a server-side failure, and a final ``done`` event when
         the command has exited (the stream then ends). Detaching never kills the command. Pass
-        ``from_seq`` (the last ``seq`` you processed) to re-attach without replay. A command the
-        server has already reaped answers either nothing (404) or an ``error`` event followed by
+        ``from_seq`` (the last ``seq`` you processed) to re-attach without replay; ``from_seq=0``
+        is a position like any other: from the first event. A stream that does not exist (an
+        unknown exec id, a killed sandbox) raises :class:`NotFoundError` at the first read; a
+        command the server has already reaped may instead answer an ``error`` event followed by
         ``done``.
         """
-        params = {"from_seq": from_seq} if from_seq else None
-        try:
-            for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
-                ev = _exec_event(sse)
-                if ev.kind == "stdout":
-                    self.stdout += ev.data
-                elif ev.kind == "stderr":
-                    self.stderr += ev.data
-                yield ev
-        except NotFoundError:
-            return
+        params = {"from_seq": int(from_seq)} if from_seq is not None else None
+        for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
+            ev = _exec_event(sse)
+            if ev.kind == "stdout":
+                self.stdout += ev.data
+            elif ev.kind == "stderr":
+                self.stderr += ev.data
+            yield ev
 
 
 class Commands:
@@ -385,17 +512,32 @@ class Commands:
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         user: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> BackgroundCommand:
-        body = compact(
-            {
-                "command": normalize_command(command),
-                "cwd": cwd,
-                "envVars": dict(env) if env else None,
-                "user": user,
-            }
+        """Start a command in the background. ``request_timeout`` is how long the start request
+        may take (default 120 s)."""
+        res = (
+            self._http.json(
+                "POST",
+                f"/sandboxes/{self._id}/commands/start",
+                body=merge_body(_start_body(command, cwd, env, user), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
+            )
+            or {}
         )
-        res = self._http.json("POST", f"/sandboxes/{self._id}/commands/start", body=body, timeout=120) or {}
         return BackgroundCommand(self._http, self._id, res.get("execId", ""), int(res.get("pid") or 0))
+
+    def ref(self, exec_id: str, *, pid: Optional[int] = None) -> BackgroundCommand:
+        """A handle for a command that is already running, from its exec id. No request is made
+        and nothing is checked: a wrong id shows as :class:`NotFoundError` on first use.
+
+        ``input``, ``close``, ``wait``, ``connect`` and ``result`` need the exec id only.
+        ``kill`` needs the pid: pass ``pid=`` when you have it, else ``kill`` looks it up.
+        """
+        return BackgroundCommand(self._http, self._id, _need_id("exec_id", exec_id), int(pid or 0))
 
     def list(self) -> List[ProcessInfo]:
         return [
@@ -482,16 +624,23 @@ class Files:
     def download(
         self, path: str, dest: Union[str, "os.PathLike[str]", IO[bytes]], *, user: Optional[str] = None
     ) -> int:
-        """Stream ``path`` into a local file (a path or an open binary file); returns the byte count."""
-        f: Any = dest if hasattr(dest, "write") else open(os.fspath(dest), "wb")
+        """Stream ``path`` into a local file (a path or an open binary file); returns the byte count.
+
+        With a path, the bytes go to a temporary file beside it (``<dest>.<random>.part``) that
+        is moved onto ``dest`` once the whole file has arrived: a download that fails (a ``404``,
+        a broken connection) raises and leaves no file behind, and a file already at ``dest``
+        keeps its content. An open file is written as the bytes arrive and is yours to discard.
+        """
+        out = _Download(dest)
         total = 0
         try:
             for chunk in self.read_stream(path, user=user):
-                f.write(chunk)
+                out.f.write(chunk)
                 total += len(chunk)
-        finally:
-            if f is not dest:
-                f.close()
+            out.commit()
+        except BaseException:
+            out.abort()
+            raise
         return total
 
     def read_text(self, path: str, *, encoding: str = "utf-8", user: Optional[str] = None) -> str:
@@ -508,6 +657,9 @@ class Files:
 
 
 class Pty:
+    """A terminal session: opened with ``sandbox.pty.open``, or addressed by its exec id with
+    ``sandbox.pty.ref(exec_id)`` (no request; ``pid`` is 0 when not known — nothing needs it)."""
+
     def __init__(self, http: _SyncHTTP, sandbox_id: str, exec_id: str, pid: int) -> None:
         self._http = http
         self.sandbox_id = sandbox_id
@@ -544,21 +696,34 @@ class Ptys:
         cols: int = 80,
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Pty:
+        """Open a terminal. ``request_timeout`` is how long the request may take (default 120 s)."""
         res = (
             self._http.json(
                 "POST",
                 f"/sandboxes/{self._id}/pty",
-                body=_pty_body(command, rows, cols, cwd, env),
-                timeout=120,
+                body=merge_body(_pty_body(command, rows, cols, cwd, env), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
             )
             or {}
         )
         return Pty(self._http, self._id, res.get("execId", ""), int(res.get("pid") or 0))
 
+    def ref(self, exec_id: str, *, pid: Optional[int] = None) -> Pty:
+        """A handle for an open terminal session, from its exec id. No request is made:
+        ``input``, ``resize``, ``kill`` and ``connect`` need the exec id only."""
+        return Pty(self._http, self._id, _need_id("exec_id", exec_id), int(pid or 0))
+
 
 class Sandbox(SandboxInfo):
-    """A sandbox record bound to a client. Use ``client.sandboxes.create()`` / ``.get()`` to obtain one."""
+    """A sandbox record bound to a client. Use ``client.sandboxes.create()`` / ``.get()`` to obtain
+    one, or ``client.sandboxes.ref(id)`` for a handle that makes no request: its ``id`` is set and
+    every other record field is empty (``state`` is ``None``) until ``refresh()`` or a lifecycle
+    call that answers the record fills them in. Every method works on either kind of handle."""
 
     _http: _SyncHTTP
     commands: Commands
@@ -587,8 +752,29 @@ class Sandbox(SandboxInfo):
         self._http.json("DELETE", f"/sandboxes/{self.id}", retry=True)
         self.state = "killed"
 
-    def freeze(self, *, wait: bool = True, timeout: float = 90, interval: float = 2) -> Sandbox:
-        res = self._http.json("POST", f"/sandboxes/{self.id}/freeze", retry=True, timeout=120) or {}
+    def freeze(
+        self,
+        *,
+        wait: bool = True,
+        timeout: float = 90,
+        interval: float = 2,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        """Freeze the sandbox. ``timeout`` bounds the wait for ``frozen`` (``wait=True``);
+        ``request_timeout`` is how long the freeze request itself may take (default 120 s)."""
+        res = (
+            self._http.json(
+                "POST",
+                f"/sandboxes/{self.id}/freeze",
+                body=merge_body(None, extra_body),
+                params=merge_query(None, extra_query),
+                retry=True,
+                timeout=_boot_timeout(request_timeout),
+            )
+            or {}
+        )
         if res.get("state") == "frozen" and "id" in res:
             return self._update(res)
         if res.get("state") == "frozen":
@@ -609,27 +795,43 @@ class Sandbox(SandboxInfo):
                 raise WaitTimeout(f"sandbox {self.id} still {self.state} after {timeout:g}s")
             time.sleep(interval)
 
-    def resume(self, *, timeout: Optional[int] = None, request_timeout: Optional[float] = None) -> Sandbox:
-        """``timeout`` is the sandbox's new lifetime in seconds; ``request_timeout`` is how long
-        this call may take (default 120 s)."""
-        body = compact({"timeout": int(timeout) if timeout is not None else None})
+    def resume(
+        self,
+        *,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        """``timeout`` is the sandbox's new lifetime in seconds, sent as given (fractions
+        included); ``request_timeout`` is how long this call may take (default 120 s)."""
         return self._update(
             self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/resume",
-                body=body,
+                body=merge_body(_lifetime_body(timeout), extra_body),
+                params=merge_query(None, extra_query),
                 retry=True,
                 timeout=_boot_timeout(request_timeout),
             )
         )
 
     def rollback(
-        self, *, version: int = 0, timeout: Optional[int] = None, request_timeout: Optional[float] = None
+        self,
+        *,
+        version: int = 0,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Sandbox:
-        body = compact({"version": int(version), "timeout": int(timeout) if timeout is not None else None})
         return self._update(
             self._http.json(
-                "POST", f"/sandboxes/{self.id}/rollback", body=body, timeout=_boot_timeout(request_timeout)
+                "POST",
+                f"/sandboxes/{self.id}/rollback",
+                body=merge_body(_lifetime_body(timeout, version), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
             )
         )
 
@@ -640,40 +842,78 @@ class Sandbox(SandboxInfo):
         metadata: Optional[Mapping[str, Any]] = None,
         timeout: float = 120,
         request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Sandbox:
-        """``timeout`` bounds the retries while the clone is still starting (503 + Retry-After);
-        ``request_timeout`` bounds each request (default 120 s)."""
+        """``timeout`` bounds the wait while the clone is still starting (503 + Retry-After);
+        ``request_timeout`` bounds each request (default 120 s). ``wait_on_busy=False`` turns
+        that wait off: the 503 is raised at once (:class:`ServerError`, with ``retry_after``)."""
         body = compact({"version": int(version), "metadata": check_metadata(metadata)})
         res = self._http.json(
             "POST",
             f"/sandboxes/{self.id}/clone",
-            body=body,
+            body=merge_body(body, extra_body),
+            params=merge_query(None, extra_query),
             timeout=_boot_timeout(request_timeout),
-            retry_after_until=time.monotonic() + timeout,
+            retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
         )
         return Sandbox._bind(self._http, res)
 
-    def set_timeout(self, seconds: int) -> None:
-        self._http.json("POST", f"/sandboxes/{self.id}/timeout", body={"timeout": int(seconds)}, retry=True)
+    def set_timeout(self, seconds: Seconds, *, extra_body: Extra = None, extra_query: Extra = None) -> None:
+        """Set the lifetime to ``seconds`` from now (``0`` clears it). The number is sent as
+        given: ``300`` as ``300``, ``1.5`` as ``1.5``."""
+        self._http.json(
+            "POST",
+            f"/sandboxes/{self.id}/timeout",
+            body=merge_body({"timeout": _lifetime(seconds)}, extra_body),
+            params=merge_query(None, extra_query),
+            retry=True,
+        )
 
-    def reset(self, *, timeout: float = 120, request_timeout: Optional[float] = None) -> Sandbox:
+    def reset(
+        self,
+        *,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        """``timeout`` bounds the wait on 503 + Retry-After; ``wait_on_busy=False`` turns that
+        wait off; ``request_timeout`` bounds each request (default 120 s)."""
         return self._update(
             self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/reset",
+                body=merge_body(None, extra_body),
+                params=merge_query(None, extra_query),
                 timeout=_boot_timeout(request_timeout),
-                retry_after_until=time.monotonic() + timeout,
+                retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
             )
         )
 
-    def grow_disk(self, disk_size_gb: int, *, apply: Optional[str] = None) -> ResourceUpdate:
+    def grow_disk(
+        self,
+        disk_size_gb: int,
+        *,
+        apply: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> ResourceUpdate:
         """Grow the disk to ``disk_size_gb`` GB (grow only; online on a running sandbox).
 
         ``apply="later"`` only records the size; it takes effect on the next resume or reset.
         The returned :class:`ResourceUpdate` says how far it got (``applied`` / ``pending``).
+        ``request_timeout`` is how long this call may take (default 120 s).
         """
         res = self._http.json(
-            "PATCH", f"/sandboxes/{self.id}/resources", body=_resources_body(disk_size_gb, apply), timeout=120
+            "PATCH",
+            f"/sandboxes/{self.id}/resources",
+            body=merge_body(_resources_body(disk_size_gb, apply), extra_body),
+            params=merge_query(None, extra_query),
+            timeout=_boot_timeout(request_timeout),
         )
         out = ResourceUpdate.from_dict(res or {})
         if out.sandbox:
@@ -687,30 +927,37 @@ class Sandbox(SandboxInfo):
         template: Optional[str] = None,
         timeout: float = 120,
         request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Migration:
         """Move the sandbox onto another template, keeping its disk.
 
         A cold boot, like ``reset``: processes are killed and memory is discarded. Pass the
         target's ``template_id`` or its name as ``template=``. :class:`Migration` lists what
         changed; an empty list means the target differed in nothing and nothing was restarted.
+        ``timeout`` bounds the wait on 503 + Retry-After (``wait_on_busy=False``: no wait).
         """
         res = self._http.json(
             "POST",
             f"/sandboxes/{self.id}/migrate",
-            body=_migrate_body(template_id, template),
+            body=merge_body(_migrate_body(template_id, template), extra_body),
+            params=merge_query(None, extra_query),
             timeout=_boot_timeout(request_timeout),
-            retry_after_until=time.monotonic() + timeout,
+            retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
         )
         out = Migration.from_dict(res or {})
         if out.sandbox:
             self._update(out.sandbox)
         return out
 
-    def metrics(self, *, start: Optional[int] = None, end: Optional[int] = None) -> List[MetricPoint]:
-        rows = self._http.json(
-            "GET", f"/sandboxes/{self.id}/metrics", params=_metrics_params(start, end), retry=True
+    def metrics(self, *, start: Optional[int] = None, end: Optional[int] = None) -> ListResult[MetricPoint]:
+        """Usage samples; the result is a list, and ``.raw`` is the answer as received."""
+        return _metric_rows(
+            self._http.json(
+                "GET", f"/sandboxes/{self.id}/metrics", params=_metrics_params(start, end), retry=True
+            )
         )
-        return [MetricPoint.from_dict(r) for r in (rows or [])]
 
     # commands
     def exec(
@@ -723,17 +970,31 @@ class Sandbox(SandboxInfo):
         timeout: int = 60,
         on_stdout: Optional[OutputCallback] = None,
         on_stderr: Optional[OutputCallback] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> CommandResult:
         """Run a command and wait for it. A non-zero exit code is data, not an error.
 
         With ``on_stdout`` / ``on_stderr`` the output is streamed: each callback gets the chunks
         as they arrive, and the returned result still carries the whole output. ``exec`` is never
         retried; a connection lost after the request was sent raises :class:`ResultUnknownError`.
+        ``timeout`` is the command's own limit, enforced in the sandbox; ``request_timeout`` is
+        how long the request may take (default ``timeout`` + 30 s).
         """
         if on_stdout is not None or on_stderr is not None:
             out: List[str] = []
             err: List[str] = []
-            for ev in self.exec_stream(command, cwd=cwd, env=env, user=user, timeout=timeout):
+            for ev in self.exec_stream(
+                command,
+                cwd=cwd,
+                env=env,
+                user=user,
+                timeout=timeout,
+                request_timeout=request_timeout,
+                extra_body=extra_body,
+                extra_query=extra_query,
+            ):
                 if ev.kind == "stdout":
                     out.append(ev.data)
                     if on_stdout is not None:
@@ -749,10 +1010,15 @@ class Sandbox(SandboxInfo):
                 elif ev.kind == "error":
                     raise _stream_failure(ev)
             raise _no_exit()
-        body = _exec_body(command, cwd, env, user, timeout)
         return CommandResult.from_dict(
             self._http.json(
-                "POST", f"/sandboxes/{self.id}/exec", body=body, timeout=timeout + 30, long=True, sent=True
+                "POST",
+                f"/sandboxes/{self.id}/exec",
+                body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_exec_timeout(timeout, request_timeout),
+                long=True,
+                sent=True,
             )
         )
 
@@ -764,10 +1030,17 @@ class Sandbox(SandboxInfo):
         env: Optional[Mapping[str, str]] = None,
         user: Optional[str] = None,
         timeout: int = 60,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Iterator[ExecEvent]:
-        body = _exec_body(command, cwd, env, user, timeout)
         for ev in self._http.sse(
-            "POST", f"/sandboxes/{self.id}/sse/exec", body=body, timeout=timeout + 30, sent=True
+            "POST",
+            f"/sandboxes/{self.id}/sse/exec",
+            body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+            params=merge_query(None, extra_query),
+            timeout=_exec_timeout(timeout, request_timeout),
+            sent=True,
         ):
             yield _exec_event(ev)
 
@@ -780,14 +1053,18 @@ class Sandbox(SandboxInfo):
         env: Optional[Mapping[str, str]] = None,
         timeout: int = 60,
         images: str = "base64",
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> CodeResult:
         body = _run_code_body(code, language, context_id, env, timeout, images)
         return CodeResult.from_dict(
             self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/run-code",
-                body=body,
-                timeout=timeout + 30,
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_exec_timeout(timeout, request_timeout),
                 long=True,
                 sent=True,
             )
@@ -801,10 +1078,15 @@ class Sandbox(SandboxInfo):
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
         return Grant.from_dict(
             self._http.json(
-                "PUT", f"/sandboxes/{self.id}/grants/{user_id}", body=_grant_body(perm, expires_at, reason)
+                "PUT",
+                f"/sandboxes/{self.id}/grants/{user_id}",
+                body=merge_body(_grant_body(perm, expires_at, reason), extra_body),
+                params=merge_query(None, extra_query),
             )
         )
 
@@ -833,73 +1115,224 @@ class Sandboxes:
         template: Optional[str] = None,
         *,
         template_id: Optional[str] = None,
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
         on_timeout: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         env_vars: Optional[Mapping[str, str]] = None,
         network: Optional[Union[NetworkConfig, Mapping[str, Any]]] = None,
         region: Optional[str] = None,
         request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Sandbox:
         """Create a sandbox. ``timeout`` is its lifetime in seconds; ``region`` is where a template
         name is looked up (default: the account's default region); ``request_timeout`` is how long
-        this call may take (default 120 s)."""
+        this call may take (default 120 s). ``extra_body`` / ``extra_query`` add fields the SDK
+        has no parameter for (top-level keys; yours win over the SDK's)."""
         body = _create_body(template, template_id, timeout, on_timeout, metadata, env_vars, network, region)
         return Sandbox._bind(
             self._http,
-            self._http.json("POST", "/sandboxes", body=body, timeout=_boot_timeout(request_timeout)),
+            self._http.json(
+                "POST",
+                "/sandboxes",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
+            ),
         )
 
-    def list(self, state: Union[None, str, Sequence[str]] = None) -> List[SandboxSummary]:
+    def list(
+        self, state: Union[None, str, Sequence[str]] = None, *, extra_query: Extra = None
+    ) -> ListResult[SandboxSummary]:
+        """The account's sandboxes: a list of rows that also carries ``.has_more`` and ``.raw``
+        (the answer's envelope)."""
         return _list_rows(
-            self._http.json("GET", "/sandboxes", params={"state": _state_param(state)}, retry=True)
+            self._http.json(
+                "GET",
+                "/sandboxes",
+                params=merge_query({"state": _state_param(state)}, extra_query),
+                retry=True,
+            )
         )
 
     def shared(self) -> List[Sandbox]:
-        return [
-            Sandbox._bind(self._http, r)
-            for r in (self._http.json("GET", "/sandboxes/shared", retry=True) or [])
-        ]
+        rows = self._http.json("GET", "/sandboxes/shared", retry=True)
+        return [Sandbox._bind(self._http, r) for r in (rows or [])]
 
     def get(self, sandbox_id: str) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return Sandbox._bind(self._http, self._http.json("GET", f"/sandboxes/{sandbox_id}", retry=True))
 
     connect = get
 
+    def ref(self, sandbox_id: str) -> Sandbox:
+        """A handle for a sandbox whose id you already hold. No request is made.
+
+        The handle is the one ``get`` returns, minus the record: ``id`` is set, every other
+        record field is empty (``state``, ``template_id``, ``region`` … are ``None``,
+        ``versions`` / ``metadata`` / ``raw`` are empty, ``port_url()`` raises ``ValueError``)
+        until ``refresh()`` — or a lifecycle call that answers the record — fills them in.
+        Everything else works at once: ``exec``, ``exec_stream``, ``run_code``, ``files``,
+        ``commands``, ``pty`` and the lifecycle calls. The id is not checked: an unknown or
+        killed sandbox shows as :class:`NotFoundError` on first use. Nothing but the id is
+        needed to address a sandbox, whatever its region.
+        """
+        sb = Sandbox._bind(self._http, {"id": _need_id("sandbox_id", sandbox_id)})
+        sb.raw = {}
+        return sb
+
     def kill(self, sandbox_id: str) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         self._http.json("DELETE", f"/sandboxes/{sandbox_id}", retry=True)
 
-    def freeze(self, sandbox_id: str, *, wait: bool = True, timeout: float = 90) -> Sandbox:
-        return self._stub(sandbox_id).freeze(wait=wait, timeout=timeout)
+    def freeze(
+        self,
+        sandbox_id: str,
+        *,
+        wait: bool = True,
+        timeout: float = 90,
+        interval: float = 2,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).freeze(
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
-    def resume(self, sandbox_id: str, *, timeout: Optional[int] = None) -> Sandbox:
-        return self._stub(sandbox_id).resume(timeout=timeout)
+    def resume(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).resume(
+            timeout=timeout, request_timeout=request_timeout, extra_body=extra_body, extra_query=extra_query
+        )
 
-    def rollback(self, sandbox_id: str, *, version: int = 0, timeout: Optional[int] = None) -> Sandbox:
-        return self._stub(sandbox_id).rollback(version=version, timeout=timeout)
+    def rollback(
+        self,
+        sandbox_id: str,
+        *,
+        version: int = 0,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).rollback(
+            version=version,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     def clone(
-        self, sandbox_id: str, *, version: int = 0, metadata: Optional[Mapping[str, Any]] = None
+        self,
+        sandbox_id: str,
+        *,
+        version: int = 0,
+        metadata: Optional[Mapping[str, Any]] = None,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Sandbox:
-        return self._stub(sandbox_id).clone(version=version, metadata=metadata)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).clone(
+            version=version,
+            metadata=metadata,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
-    def set_timeout(self, sandbox_id: str, seconds: int) -> None:
-        self._stub(sandbox_id).set_timeout(seconds)
+    def set_timeout(
+        self, sandbox_id: str, seconds: Seconds, *, extra_body: Extra = None, extra_query: Extra = None
+    ) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        self._stub(sandbox_id).set_timeout(seconds, extra_body=extra_body, extra_query=extra_query)
 
-    def reset(self, sandbox_id: str) -> Sandbox:
-        return self._stub(sandbox_id).reset()
+    def reset(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).reset(
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
-    def grow_disk(self, sandbox_id: str, disk_size_gb: int, *, apply: Optional[str] = None) -> ResourceUpdate:
-        return self._stub(sandbox_id).grow_disk(disk_size_gb, apply=apply)
+    def grow_disk(
+        self,
+        sandbox_id: str,
+        disk_size_gb: int,
+        *,
+        apply: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> ResourceUpdate:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).grow_disk(
+            disk_size_gb,
+            apply=apply,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     def migrate(
-        self, sandbox_id: str, template_id: Optional[str] = None, *, template: Optional[str] = None
+        self,
+        sandbox_id: str,
+        template_id: Optional[str] = None,
+        *,
+        template: Optional[str] = None,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Migration:
-        return self._stub(sandbox_id).migrate(template_id, template=template)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).migrate(
+            template_id,
+            template=template,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     def metrics(
         self, sandbox_id: str, *, start: Optional[int] = None, end: Optional[int] = None
-    ) -> List[MetricPoint]:
+    ) -> ListResult[MetricPoint]:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return self._stub(sandbox_id).metrics(start=start, end=end)
 
     def grant(
@@ -910,16 +1343,29 @@ class Sandboxes:
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
-        return self._stub(sandbox_id).grant(user_id, perm=perm, expires_at=expires_at, reason=reason)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return self._stub(sandbox_id).grant(
+            user_id,
+            perm=perm,
+            expires_at=expires_at,
+            reason=reason,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     def grants(self, sandbox_id: str) -> List[Grant]:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return self._stub(sandbox_id).grants()
 
     def revoke(self, sandbox_id: str, user_id: str) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         self._stub(sandbox_id).revoke(user_id)
 
     def _stub(self, sandbox_id: str) -> Sandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return Sandbox._bind(self._http, {"id": sandbox_id})
 
 
@@ -973,14 +1419,24 @@ class AsyncBackgroundCommand:
     ) -> CommandResult:
         """Follow the command to its end and return its output and exit code (see the sync
         variant). Callbacks may be plain functions or coroutine functions."""
-        async for ev in self.connect(from_seq=from_seq):
-            if ev.kind == "stdout":
-                await _acall(on_stdout, ev.data)
-            elif ev.kind == "stderr":
-                await _acall(on_stderr, ev.data)
+        try:
+            async for ev in self.connect(from_seq=from_seq):
+                if ev.kind == "stdout":
+                    await _acall(on_stdout, ev.data)
+                elif ev.kind == "stderr":
+                    await _acall(on_stderr, ev.data)
+        except NotFoundError:
+            # No stream to follow (any more); ``wait`` says whether the command is known at all.
+            pass
         return CommandResult(stdout=self.stdout, stderr=self.stderr, exit_code=await self.wait())
 
     async def kill(self, signal: int = 9) -> None:
+        """Signal the command. The API kills by pid: a handle made by ``commands.ref`` without
+        ``pid=`` looks its pid up first (one ``GET /commands``, remembered on the handle) and
+        raises :class:`NotFoundError` when the command is not running."""
+        if not self.pid:
+            rows = await self._http.json("GET", f"/sandboxes/{self.sandbox_id}/commands", retry=True)
+            self.pid = _pid_of(rows, self.sandbox_id, self.exec_id)
         await self._http.json(
             "POST", f"/sandboxes/{self.sandbox_id}/commands/kill", body={"pid": self.pid, "signal": signal}
         )
@@ -989,20 +1445,17 @@ class AsyncBackgroundCommand:
         """Attach to the command's output stream (SSE; user guide §8.3 / §15.4).
 
         Same events as the sync variant: ``stdout`` / ``stderr`` (with ``seq``), ``gap``,
-        ``error``, then a final ``done``. ``from_seq`` re-attaches without replay; a reaped
-        command yields nothing (404) or ``error`` then ``done``.
+        ``error``, then a final ``done``. ``from_seq`` re-attaches without replay (``0`` = from
+        the first event); a stream that does not exist raises :class:`NotFoundError`.
         """
-        params = {"from_seq": from_seq} if from_seq else None
-        try:
-            async for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
-                ev = _exec_event(sse)
-                if ev.kind == "stdout":
-                    self.stdout += ev.data
-                elif ev.kind == "stderr":
-                    self.stderr += ev.data
-                yield ev
-        except NotFoundError:
-            return
+        params = {"from_seq": int(from_seq)} if from_seq is not None else None
+        async for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
+            ev = _exec_event(sse)
+            if ev.kind == "stdout":
+                self.stdout += ev.data
+            elif ev.kind == "stderr":
+                self.stderr += ev.data
+            yield ev
 
 
 class AsyncCommands:
@@ -1017,20 +1470,27 @@ class AsyncCommands:
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         user: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncBackgroundCommand:
-        body = compact(
-            {
-                "command": normalize_command(command),
-                "cwd": cwd,
-                "envVars": dict(env) if env else None,
-                "user": user,
-            }
-        )
+        """Start a command in the background (see the sync variant)."""
         res = (
-            await self._http.json("POST", f"/sandboxes/{self._id}/commands/start", body=body, timeout=120)
+            await self._http.json(
+                "POST",
+                f"/sandboxes/{self._id}/commands/start",
+                body=merge_body(_start_body(command, cwd, env, user), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
+            )
             or {}
         )
         return AsyncBackgroundCommand(self._http, self._id, res.get("execId", ""), int(res.get("pid") or 0))
+
+    def ref(self, exec_id: str, *, pid: Optional[int] = None) -> AsyncBackgroundCommand:
+        """A handle for a command that is already running, from its exec id; no request is made
+        (not a coroutine). See the sync variant."""
+        return AsyncBackgroundCommand(self._http, self._id, _need_id("exec_id", exec_id), int(pid or 0))
 
     async def list(self) -> List[ProcessInfo]:
         rows = await self._http.json("GET", f"/sandboxes/{self._id}/commands", retry=True)
@@ -1127,17 +1587,19 @@ class AsyncFiles:
         self, path: str, dest: Union[str, "os.PathLike[str]", IO[bytes]], *, user: Optional[str] = None
     ) -> int:
         """Stream ``path`` into a local file (a path or an open binary file); returns the byte count.
-        Local writes run in a worker thread."""
+        Local writes run in a worker thread. A failed download leaves no file behind (see the
+        sync variant)."""
         loop = asyncio.get_running_loop()
-        f: Any = dest if hasattr(dest, "write") else open(os.fspath(dest), "wb")
+        out = _Download(dest)
         total = 0
         try:
             async for chunk in self.read_stream(path, user=user):
-                await loop.run_in_executor(None, f.write, chunk)
+                await loop.run_in_executor(None, out.f.write, chunk)
                 total += len(chunk)
-        finally:
-            if f is not dest:
-                f.close()
+            out.commit()
+        except BaseException:
+            out.abort()
+            raise
         return total
 
     async def read_text(self, path: str, *, encoding: str = "utf-8", user: Optional[str] = None) -> str:
@@ -1190,17 +1652,26 @@ class AsyncPtys:
         cols: int = 80,
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncPty:
         res = (
             await self._http.json(
                 "POST",
                 f"/sandboxes/{self._id}/pty",
-                body=_pty_body(command, rows, cols, cwd, env),
-                timeout=120,
+                body=merge_body(_pty_body(command, rows, cols, cwd, env), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
             )
             or {}
         )
         return AsyncPty(self._http, self._id, res.get("execId", ""), int(res.get("pid") or 0))
+
+    def ref(self, exec_id: str, *, pid: Optional[int] = None) -> AsyncPty:
+        """A handle for an open terminal session, from its exec id; no request is made (not a
+        coroutine)."""
+        return AsyncPty(self._http, self._id, _need_id("exec_id", exec_id), int(pid or 0))
 
 
 class AsyncSandbox(SandboxInfo):
@@ -1230,8 +1701,29 @@ class AsyncSandbox(SandboxInfo):
         await self._http.json("DELETE", f"/sandboxes/{self.id}", retry=True)
         self.state = "killed"
 
-    async def freeze(self, *, wait: bool = True, timeout: float = 90, interval: float = 2) -> AsyncSandbox:
-        res = await self._http.json("POST", f"/sandboxes/{self.id}/freeze", retry=True, timeout=120) or {}
+    async def freeze(
+        self,
+        *,
+        wait: bool = True,
+        timeout: float = 90,
+        interval: float = 2,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> AsyncSandbox:
+        """Freeze the sandbox. ``timeout`` bounds the wait for ``frozen`` (``wait=True``);
+        ``request_timeout`` is how long the freeze request itself may take (default 120 s)."""
+        res = (
+            await self._http.json(
+                "POST",
+                f"/sandboxes/{self.id}/freeze",
+                body=merge_body(None, extra_body),
+                params=merge_query(None, extra_query),
+                retry=True,
+                timeout=_boot_timeout(request_timeout),
+            )
+            or {}
+        )
         if res.get("state") == "frozen" and "id" in res:
             return self._update(res)
         if res.get("state") == "frozen":
@@ -1253,26 +1745,42 @@ class AsyncSandbox(SandboxInfo):
             await asyncio.sleep(interval)
 
     async def resume(
-        self, *, timeout: Optional[int] = None, request_timeout: Optional[float] = None
+        self,
+        *,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
-        body = compact({"timeout": int(timeout) if timeout is not None else None})
+        """``timeout`` is the sandbox's new lifetime in seconds, sent as given (fractions
+        included); ``request_timeout`` is how long this call may take (default 120 s)."""
         return self._update(
             await self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/resume",
-                body=body,
+                body=merge_body(_lifetime_body(timeout), extra_body),
+                params=merge_query(None, extra_query),
                 retry=True,
                 timeout=_boot_timeout(request_timeout),
             )
         )
 
     async def rollback(
-        self, *, version: int = 0, timeout: Optional[int] = None, request_timeout: Optional[float] = None
+        self,
+        *,
+        version: int = 0,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
-        body = compact({"version": int(version), "timeout": int(timeout) if timeout is not None else None})
         return self._update(
             await self._http.json(
-                "POST", f"/sandboxes/{self.id}/rollback", body=body, timeout=_boot_timeout(request_timeout)
+                "POST",
+                f"/sandboxes/{self.id}/rollback",
+                body=merge_body(_lifetime_body(timeout, version), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
             )
         )
 
@@ -1283,36 +1791,80 @@ class AsyncSandbox(SandboxInfo):
         metadata: Optional[Mapping[str, Any]] = None,
         timeout: float = 120,
         request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
+        """``timeout`` bounds the wait while the clone is still starting (503 + Retry-After);
+        ``request_timeout`` bounds each request (default 120 s). ``wait_on_busy=False`` turns
+        that wait off: the 503 is raised at once (:class:`ServerError`, with ``retry_after``)."""
         body = compact({"version": int(version), "metadata": check_metadata(metadata)})
         res = await self._http.json(
             "POST",
             f"/sandboxes/{self.id}/clone",
-            body=body,
+            body=merge_body(body, extra_body),
+            params=merge_query(None, extra_query),
             timeout=_boot_timeout(request_timeout),
-            retry_after_until=time.monotonic() + timeout,
+            retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
         )
         return AsyncSandbox._bind(self._http, res)
 
-    async def set_timeout(self, seconds: int) -> None:
+    async def set_timeout(
+        self, seconds: Seconds, *, extra_body: Extra = None, extra_query: Extra = None
+    ) -> None:
+        """Set the lifetime to ``seconds`` from now (``0`` clears it). The number is sent as
+        given: ``300`` as ``300``, ``1.5`` as ``1.5``."""
         await self._http.json(
-            "POST", f"/sandboxes/{self.id}/timeout", body={"timeout": int(seconds)}, retry=True
+            "POST",
+            f"/sandboxes/{self.id}/timeout",
+            body=merge_body({"timeout": _lifetime(seconds)}, extra_body),
+            params=merge_query(None, extra_query),
+            retry=True,
         )
 
-    async def reset(self, *, timeout: float = 120, request_timeout: Optional[float] = None) -> AsyncSandbox:
+    async def reset(
+        self,
+        *,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> AsyncSandbox:
+        """``timeout`` bounds the wait on 503 + Retry-After; ``wait_on_busy=False`` turns that
+        wait off; ``request_timeout`` bounds each request (default 120 s)."""
         return self._update(
             await self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/reset",
+                body=merge_body(None, extra_body),
+                params=merge_query(None, extra_query),
                 timeout=_boot_timeout(request_timeout),
-                retry_after_until=time.monotonic() + timeout,
+                retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
             )
         )
 
-    async def grow_disk(self, disk_size_gb: int, *, apply: Optional[str] = None) -> ResourceUpdate:
-        """Grow the disk to ``disk_size_gb`` GB (see the sync variant)."""
+    async def grow_disk(
+        self,
+        disk_size_gb: int,
+        *,
+        apply: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> ResourceUpdate:
+        """Grow the disk to ``disk_size_gb`` GB (grow only; online on a running sandbox).
+
+        ``apply="later"`` only records the size; it takes effect on the next resume or reset.
+        The returned :class:`ResourceUpdate` says how far it got (``applied`` / ``pending``).
+        ``request_timeout`` is how long this call may take (default 120 s).
+        """
         res = await self._http.json(
-            "PATCH", f"/sandboxes/{self.id}/resources", body=_resources_body(disk_size_gb, apply), timeout=120
+            "PATCH",
+            f"/sandboxes/{self.id}/resources",
+            body=merge_body(_resources_body(disk_size_gb, apply), extra_body),
+            params=merge_query(None, extra_query),
+            timeout=_boot_timeout(request_timeout),
         )
         out = ResourceUpdate.from_dict(res or {})
         if out.sandbox:
@@ -1326,25 +1878,39 @@ class AsyncSandbox(SandboxInfo):
         template: Optional[str] = None,
         timeout: float = 120,
         request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Migration:
-        """Move the sandbox onto another template, keeping its disk (see the sync variant)."""
+        """Move the sandbox onto another template, keeping its disk.
+
+        A cold boot, like ``reset``: processes are killed and memory is discarded. Pass the
+        target's ``template_id`` or its name as ``template=``. :class:`Migration` lists what
+        changed; an empty list means the target differed in nothing and nothing was restarted.
+        ``timeout`` bounds the wait on 503 + Retry-After (``wait_on_busy=False``: no wait).
+        """
         res = await self._http.json(
             "POST",
             f"/sandboxes/{self.id}/migrate",
-            body=_migrate_body(template_id, template),
+            body=merge_body(_migrate_body(template_id, template), extra_body),
+            params=merge_query(None, extra_query),
             timeout=_boot_timeout(request_timeout),
-            retry_after_until=time.monotonic() + timeout,
+            retry_after_until=self._http.core.busy_wait_until(timeout, wait_on_busy),
         )
         out = Migration.from_dict(res or {})
         if out.sandbox:
             self._update(out.sandbox)
         return out
 
-    async def metrics(self, *, start: Optional[int] = None, end: Optional[int] = None) -> List[MetricPoint]:
-        rows = await self._http.json(
-            "GET", f"/sandboxes/{self.id}/metrics", params=_metrics_params(start, end), retry=True
+    async def metrics(
+        self, *, start: Optional[int] = None, end: Optional[int] = None
+    ) -> ListResult[MetricPoint]:
+        """Usage samples; the result is a list, and ``.raw`` is the answer as received."""
+        return _metric_rows(
+            await self._http.json(
+                "GET", f"/sandboxes/{self.id}/metrics", params=_metrics_params(start, end), retry=True
+            )
         )
-        return [MetricPoint.from_dict(r) for r in (rows or [])]
 
     async def exec(
         self,
@@ -1356,13 +1922,25 @@ class AsyncSandbox(SandboxInfo):
         timeout: int = 60,
         on_stdout: Optional[OutputCallback] = None,
         on_stderr: Optional[OutputCallback] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> CommandResult:
         """Run a command and wait for it (see the sync variant). Callbacks may be plain
         functions or coroutine functions."""
         if on_stdout is not None or on_stderr is not None:
             out: List[str] = []
             err: List[str] = []
-            async for ev in self.exec_stream(command, cwd=cwd, env=env, user=user, timeout=timeout):
+            async for ev in self.exec_stream(
+                command,
+                cwd=cwd,
+                env=env,
+                user=user,
+                timeout=timeout,
+                request_timeout=request_timeout,
+                extra_body=extra_body,
+                extra_query=extra_query,
+            ):
                 if ev.kind == "stdout":
                     out.append(ev.data)
                     await _acall(on_stdout, ev.data)
@@ -1376,10 +1954,15 @@ class AsyncSandbox(SandboxInfo):
                 elif ev.kind == "error":
                     raise _stream_failure(ev)
             raise _no_exit()
-        body = _exec_body(command, cwd, env, user, timeout)
         return CommandResult.from_dict(
             await self._http.json(
-                "POST", f"/sandboxes/{self.id}/exec", body=body, timeout=timeout + 30, long=True, sent=True
+                "POST",
+                f"/sandboxes/{self.id}/exec",
+                body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_exec_timeout(timeout, request_timeout),
+                long=True,
+                sent=True,
             )
         )
 
@@ -1391,10 +1974,17 @@ class AsyncSandbox(SandboxInfo):
         env: Optional[Mapping[str, str]] = None,
         user: Optional[str] = None,
         timeout: int = 60,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncIterator[ExecEvent]:
-        body = _exec_body(command, cwd, env, user, timeout)
         async for ev in self._http.sse(
-            "POST", f"/sandboxes/{self.id}/sse/exec", body=body, timeout=timeout + 30, sent=True
+            "POST",
+            f"/sandboxes/{self.id}/sse/exec",
+            body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+            params=merge_query(None, extra_query),
+            timeout=_exec_timeout(timeout, request_timeout),
+            sent=True,
         ):
             yield _exec_event(ev)
 
@@ -1407,14 +1997,18 @@ class AsyncSandbox(SandboxInfo):
         env: Optional[Mapping[str, str]] = None,
         timeout: int = 60,
         images: str = "base64",
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> CodeResult:
         body = _run_code_body(code, language, context_id, env, timeout, images)
         return CodeResult.from_dict(
             await self._http.json(
                 "POST",
                 f"/sandboxes/{self.id}/run-code",
-                body=body,
-                timeout=timeout + 30,
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_exec_timeout(timeout, request_timeout),
                 long=True,
                 sent=True,
             )
@@ -1427,10 +2021,15 @@ class AsyncSandbox(SandboxInfo):
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
         return Grant.from_dict(
             await self._http.json(
-                "PUT", f"/sandboxes/{self.id}/grants/{user_id}", body=_grant_body(perm, expires_at, reason)
+                "PUT",
+                f"/sandboxes/{self.id}/grants/{user_id}",
+                body=merge_body(_grant_body(perm, expires_at, reason), extra_body),
+                params=merge_query(None, extra_query),
             )
         )
 
@@ -1457,23 +2056,44 @@ class AsyncSandboxes:
         template: Optional[str] = None,
         *,
         template_id: Optional[str] = None,
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
         on_timeout: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         env_vars: Optional[Mapping[str, str]] = None,
         network: Optional[Union[NetworkConfig, Mapping[str, Any]]] = None,
         region: Optional[str] = None,
         request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
+        """Create a sandbox. ``timeout`` is its lifetime in seconds; ``region`` is where a template
+        name is looked up (default: the account's default region); ``request_timeout`` is how long
+        this call may take (default 120 s). ``extra_body`` / ``extra_query`` add fields the SDK
+        has no parameter for (top-level keys; yours win over the SDK's)."""
         body = _create_body(template, template_id, timeout, on_timeout, metadata, env_vars, network, region)
         return AsyncSandbox._bind(
             self._http,
-            await self._http.json("POST", "/sandboxes", body=body, timeout=_boot_timeout(request_timeout)),
+            await self._http.json(
+                "POST",
+                "/sandboxes",
+                body=merge_body(body, extra_body),
+                params=merge_query(None, extra_query),
+                timeout=_boot_timeout(request_timeout),
+            ),
         )
 
-    async def list(self, state: Union[None, str, Sequence[str]] = None) -> List[SandboxSummary]:
+    async def list(
+        self, state: Union[None, str, Sequence[str]] = None, *, extra_query: Extra = None
+    ) -> ListResult[SandboxSummary]:
+        """The account's sandboxes: a list of rows that also carries ``.has_more`` and ``.raw``
+        (the answer's envelope)."""
         return _list_rows(
-            await self._http.json("GET", "/sandboxes", params={"state": _state_param(state)}, retry=True)
+            await self._http.json(
+                "GET",
+                "/sandboxes",
+                params=merge_query({"state": _state_param(state)}, extra_query),
+                retry=True,
+            )
         )
 
     async def shared(self) -> List[AsyncSandbox]:
@@ -1481,50 +2101,181 @@ class AsyncSandboxes:
         return [AsyncSandbox._bind(self._http, r) for r in (rows or [])]
 
     async def get(self, sandbox_id: str) -> AsyncSandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return AsyncSandbox._bind(
             self._http, await self._http.json("GET", f"/sandboxes/{sandbox_id}", retry=True)
         )
 
     connect = get
 
+    def ref(self, sandbox_id: str) -> AsyncSandbox:
+        """A handle for a sandbox whose id you already hold. No request is made. Not a coroutine.
+
+        The handle is the one ``get`` returns, minus the record: ``id`` is set, every other
+        record field is empty (``state``, ``template_id``, ``region`` … are ``None``,
+        ``versions`` / ``metadata`` / ``raw`` are empty, ``port_url()`` raises ``ValueError``)
+        until ``refresh()`` — or a lifecycle call that answers the record — fills them in.
+        Everything else works at once: ``exec``, ``exec_stream``, ``run_code``, ``files``,
+        ``commands``, ``pty`` and the lifecycle calls. The id is not checked: an unknown or
+        killed sandbox shows as :class:`NotFoundError` on first use. Nothing but the id is
+        needed to address a sandbox, whatever its region.
+        """
+        sb = AsyncSandbox._bind(self._http, {"id": _need_id("sandbox_id", sandbox_id)})
+        sb.raw = {}
+        return sb
+
     async def kill(self, sandbox_id: str) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         await self._http.json("DELETE", f"/sandboxes/{sandbox_id}", retry=True)
 
-    async def freeze(self, sandbox_id: str, *, wait: bool = True, timeout: float = 90) -> AsyncSandbox:
-        return await self._stub(sandbox_id).freeze(wait=wait, timeout=timeout)
+    async def freeze(
+        self,
+        sandbox_id: str,
+        *,
+        wait: bool = True,
+        timeout: float = 90,
+        interval: float = 2,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> AsyncSandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).freeze(
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
-    async def resume(self, sandbox_id: str, *, timeout: Optional[int] = None) -> AsyncSandbox:
-        return await self._stub(sandbox_id).resume(timeout=timeout)
+    async def resume(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> AsyncSandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).resume(
+            timeout=timeout, request_timeout=request_timeout, extra_body=extra_body, extra_query=extra_query
+        )
 
     async def rollback(
-        self, sandbox_id: str, *, version: int = 0, timeout: Optional[int] = None
+        self,
+        sandbox_id: str,
+        *,
+        version: int = 0,
+        timeout: Optional[Seconds] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
-        return await self._stub(sandbox_id).rollback(version=version, timeout=timeout)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).rollback(
+            version=version,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     async def clone(
-        self, sandbox_id: str, *, version: int = 0, metadata: Optional[Mapping[str, Any]] = None
+        self,
+        sandbox_id: str,
+        *,
+        version: int = 0,
+        metadata: Optional[Mapping[str, Any]] = None,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> AsyncSandbox:
-        return await self._stub(sandbox_id).clone(version=version, metadata=metadata)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).clone(
+            version=version,
+            metadata=metadata,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
-    async def set_timeout(self, sandbox_id: str, seconds: int) -> None:
-        await self._stub(sandbox_id).set_timeout(seconds)
+    async def set_timeout(
+        self, sandbox_id: str, seconds: Seconds, *, extra_body: Extra = None, extra_query: Extra = None
+    ) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        await self._stub(sandbox_id).set_timeout(seconds, extra_body=extra_body, extra_query=extra_query)
 
-    async def reset(self, sandbox_id: str) -> AsyncSandbox:
-        return await self._stub(sandbox_id).reset()
+    async def reset(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
+    ) -> AsyncSandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).reset(
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     async def grow_disk(
-        self, sandbox_id: str, disk_size_gb: int, *, apply: Optional[str] = None
+        self,
+        sandbox_id: str,
+        disk_size_gb: int,
+        *,
+        apply: Optional[str] = None,
+        request_timeout: Optional[float] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> ResourceUpdate:
-        return await self._stub(sandbox_id).grow_disk(disk_size_gb, apply=apply)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).grow_disk(
+            disk_size_gb,
+            apply=apply,
+            request_timeout=request_timeout,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     async def migrate(
-        self, sandbox_id: str, template_id: Optional[str] = None, *, template: Optional[str] = None
+        self,
+        sandbox_id: str,
+        template_id: Optional[str] = None,
+        *,
+        template: Optional[str] = None,
+        timeout: float = 120,
+        request_timeout: Optional[float] = None,
+        wait_on_busy: bool = True,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Migration:
-        return await self._stub(sandbox_id).migrate(template_id, template=template)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).migrate(
+            template_id,
+            template=template,
+            timeout=timeout,
+            request_timeout=request_timeout,
+            wait_on_busy=wait_on_busy,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     async def metrics(
         self, sandbox_id: str, *, start: Optional[int] = None, end: Optional[int] = None
-    ) -> List[MetricPoint]:
+    ) -> ListResult[MetricPoint]:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return await self._stub(sandbox_id).metrics(start=start, end=end)
 
     async def grant(
@@ -1535,14 +2286,27 @@ class AsyncSandboxes:
         perm: str = "read",
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        extra_body: Extra = None,
+        extra_query: Extra = None,
     ) -> Grant:
-        return await self._stub(sandbox_id).grant(user_id, perm=perm, expires_at=expires_at, reason=reason)
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
+        return await self._stub(sandbox_id).grant(
+            user_id,
+            perm=perm,
+            expires_at=expires_at,
+            reason=reason,
+            extra_body=extra_body,
+            extra_query=extra_query,
+        )
 
     async def grants(self, sandbox_id: str) -> List[Grant]:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return await self._stub(sandbox_id).grants()
 
     async def revoke(self, sandbox_id: str, user_id: str) -> None:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         await self._stub(sandbox_id).revoke(user_id)
 
     def _stub(self, sandbox_id: str) -> AsyncSandbox:
+        sandbox_id = _need_id("sandbox_id", sandbox_id)
         return AsyncSandbox._bind(self._http, {"id": sandbox_id})

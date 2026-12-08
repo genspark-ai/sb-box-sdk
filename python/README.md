@@ -51,7 +51,7 @@ Get an API key from the Genspark console and keep it in `SBBOX_API_KEY`. Full gu
 
 | | |
 |---|---|
-| **Sandboxes** | `client.sandboxes.create(template="base", timeout=None, on_timeout="freeze"\|"kill", metadata=…, env_vars=…, network=…, region=…)`, `.list(state=…)`, `.get(id)`, `.shared()` |
+| **Sandboxes** | `client.sandboxes.create(template="base", timeout=None, on_timeout="freeze"\|"kill", metadata=…, env_vars=…, network=…, region=…)`, `.list(state=…)` (a list with `.has_more` and `.raw`), `.get(id)`, `.ref(id)` (a handle without a request), `.shared()` |
 | **Lifecycle** | `sb.freeze(wait=True)`, `sb.resume()`, `sb.rollback(version=0)`, `sb.clone()`, `sb.reset()`, `sb.set_timeout(seconds)`, `sb.kill()`, `sb.refresh()`, `sb.metrics()`; `sb.grow_disk(disk_size_gb)` → `ResourceUpdate(applied, pending)`; `sb.migrate(template_id)` → `Migration(changed)` (keeps the disk, cold boot) |
 | **Commands** | `sb.exec(cmd, cwd=…, env=…, user=…, timeout=60)` → `CommandResult(stdout, stderr, exit_code)`; `sb.exec_stream(cmd)` yields `ExecEvent`s; `sb.commands.start(cmd)` → background handle with `.input() .close() .wait() .kill() .connect()`; `sb.exec(cmd, on_stdout=…, on_stderr=…)` streams the output to callbacks and still returns the full result; `sb.commands.start(cmd).result()` follows a background command to its end |
 | **Code** | `sb.run_code(code, language="python", context_id=…)` → `CodeResult(stdout, stderr, error, results)`; `result.text` is the main result |
@@ -83,6 +83,56 @@ async with sbbox.AsyncClient() as client:
     await sb.kill()
 ```
 
+## Working by id, from a service
+
+A service that calls the API on behalf of its users usually holds a sandbox id, not a `Sandbox`.
+`client.sandboxes.ref(id)` gives the same handle `get(id)` does without asking the API for the
+record first, so each operation is one request:
+
+```python
+sb = client.sandboxes.ref("sbx-…")  # no request
+sb.exec("make test", timeout=300, request_timeout=320)  # POST …/exec, nothing else
+sb.files.write("/home/user/in.json", payload)
+
+cmd = sb.commands.ref(exec_id)  # a command started earlier, by its exec id — no request
+cmd.input("yes\n")
+for ev in cmd.connect(from_seq=last_seq):  # from_seq=0: from the first event
+    ...
+term = sb.pty.ref(exec_id)  # likewise: input / resize / kill / connect
+```
+
+A `ref` handle has its `id` and nothing else: `state`, `template_id`, `region`, … are `None`
+(`versions`, `metadata`, `raw` empty; `port_url()` raises `ValueError`) until `sb.refresh()` or a
+lifecycle call that answers the record (`resume`, `freeze`, `reset`, …) fills them in. The id is
+not checked: an unknown or killed sandbox raises `NotFoundError` on first use. `commands.ref(…)`
+needs the pid only to `kill()`: pass `pid=` if you kept it, otherwise `kill()` looks it up.
+
+The by-id forms take the same options as the handle methods:
+
+```python
+client.sandboxes.resume(sbx_id, timeout=1800, request_timeout=30)
+client.sandboxes.reset(sbx_id, wait_on_busy=False)  # a 503 comes back at once (ServerError.retry_after)
+client.sandboxes.clone(sbx_id, extra_body={"someNewField": 1}, extra_query={"dryRun": True})
+```
+
+- **`request_timeout=`** — how long the request may take — on `create`, `freeze`, `resume`,
+  `rollback`, `clone`, `reset`, `migrate`, `grow_disk`, `exec`, `exec_stream`, `run_code`,
+  `commands.start`, `pty.open` and `templates.build`. Default: 120 s, and for `exec` /
+  `exec_stream` / `run_code` the command's `timeout` + 30 s. It never changes how long
+  connecting may take: that is `Client(connect_timeout=10)`.
+- **`wait_on_busy=False`** on `reset` / `clone` / `migrate` turns off the wait on `503` +
+  `Retry-After`. `Client(retries=0)` turns off every automatic repetition, that wait included:
+  each call is exactly one request, and the retry policy is yours.
+- **`extra_body=` / `extra_query=`** send fields the API accepts and the SDK has no parameter for
+  yet, on the calls above plus `set_timeout` and `grant` (`extra_query=` also on the two `list()`
+  calls). Top-level keys are merged into the JSON body; where a key is also set by the SDK,
+  yours wins.
+- **Lifetimes are sent as you give them**: `set_timeout(1.5)` and `resume(timeout=90.5)` send
+  `1.5` and `90.5`; `300` goes out as `300` and `300.0` as `300.0`.
+- **Lists keep the answer's envelope**: `client.sandboxes.list()` and `client.templates.list()`
+  return a `ListResult` — a `list` in every respect — with `.has_more` and `.raw`;
+  `sb.metrics()` has `.raw`.
+
 ## Keyless access from CI (OIDC)
 
 No key in your pipeline: make a trust rule for the job's identity in the API keys settings
@@ -109,7 +159,22 @@ cannot be renewed raises `OidcError`.
 ## Errors
 
 Every error derives from `sbbox.SbBoxError` and carries `status`, `code`, `message`, `detail`
-(the raw response body), `retry_after` and `request_id`.
+(the parsed response body), `retry_after` and `request_id`. An error raised for an HTTP response
+also carries the response itself — `headers` (lookups ignore case) and `body` (the raw text) —
+so you can map it onto your own errors without the response at hand:
+
+```python
+try:
+    client.sandboxes.reset(sbx_id, wait_on_busy=False)
+except sbbox.SbBoxError as e:
+    e.status, e.headers.get("Retry-After"), e.body  # 503, "5", '{"detail": "…"}'
+```
+
+Everything an error exposes is redacted: an API key that the response echoes is replaced by
+`gsk-REDACTED` in `str(e)`, `e.message`, `e.code`, `e.detail` (every string inside it), `e.body`,
+the header values and `repr(e)`, and so is the credential the request itself carried (your key,
+or the OIDC token of a keyless exchange); a response that echoes no credential is carried byte
+for byte.
 
 | Exception | When |
 |---|---|
@@ -126,6 +191,7 @@ Every error derives from `sbbox.SbBoxError` and carries `status`, `code`, `messa
 | `PoolTimeoutError` | no free connection within `pool_timeout`; nothing was sent. A `TransportError` subclass |
 | `IncompleteWriteError` | `files.write` stored a different number of bytes than were sent (`.expected`, `.written`) |
 | `ValidationError` (400/422), `ConflictError` (409), `ServerError` (5xx), `TransportError` | the usual |
+| `SbBoxError` itself | any other 4xx, and a `3xx`: redirects are not followed and are not a result (`.headers["location"]`) |
 | `TemplateBuildError`, `WaitTimeout` | raised by the client-side waits |
 
 API keys are redacted from every error message.
@@ -137,12 +203,13 @@ API keys are redacted from every error message.
 | API key | `Client(api_key=…)` | `SBBOX_API_KEY`, then `GSK_API_KEY` | required |
 | Base URL | `Client(base_url=…)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | Request timeout | `Client(timeout=60)` | — | 60 s (`exec`/`run_code` use their own timeout + 30 s) |
-| Retries | `Client(retries=3)` | — | reads and idempotent lifecycle calls retry on 502/503/504 and connection errors; `create`, `exec`, `run_code`, file writes never retry |
+| Retries | `Client(retries=3)` | — | reads and idempotent lifecycle calls retry on 502/503/504 and connection errors; `create`, `exec`, `run_code`, file writes never retry. `retries=0`: nothing is repeated, the `503` wait of `reset` / `clone` / `migrate` included |
+| Connect timeout | `Client(connect_timeout=10)` | — | 10 s to connect, on every call; a call's budget never widens it |
 | Extra headers | `Client(default_headers={…})` | — | added to every request (not `X-Api-Key` / `User-Agent`) |
 | Auth hook | `Client(auth=httpx.Auth)` | — | runs on every request, e.g. to refresh a credential |
 | Connection pools | `Client(limits=…, long_limits=…)` (`httpx.Limits`) | — | 100 connections for short calls, 200 for long-running ones |
 | Pool wait | `Client(pool_timeout=15)` | — | 15 s to get a free connection, then `PoolTimeoutError` |
-| Per-call budget | `create / resume / rollback / clone / reset / migrate (request_timeout=…)` | — | 120 s |
+| Per-call budget | `request_timeout=…` on `create / freeze / resume / rollback / clone / reset / migrate / grow_disk / commands.start / pty.open / templates.build` and on `exec / exec_stream / run_code` | — | 120 s; `exec` / `run_code`: their `timeout` + 30 s |
 
 ### Running many sandboxes from one process
 
@@ -170,7 +237,7 @@ flight at once. `transport=` / `long_transport=` replace the pools with your own
 ```python
 with open("dataset.tar", "rb") as f:
     sb.files.write("/data/dataset.tar", f)  # streamed; length checked
-sb.files.download("/data/out.parquet", "out.parquet")  # streamed to disk
+sb.files.download("/data/out.parquet", "out.parquet")  # streamed to disk; no file is left if it fails
 for chunk in sb.files.read_stream("/var/log/app.log"):
     ...
 ```
@@ -187,6 +254,12 @@ when you know it, so the write is checked against what the sandbox stored.
   `sb.refresh().timeout_at` first.
 - **`exec` is never retried.** On `ResultUnknownError`, look at the sandbox before running the
   command again.
+- **`download` is all or nothing.** The bytes go to a temporary file beside the destination
+  (`<dest>.<random>.part`), renamed onto it when the whole file has arrived; a failure removes
+  it and leaves what was at the destination untouched.
+- **A command stream that does not exist is an error.** `cmd.connect()` raises `NotFoundError`
+  for an unknown exec id (or a killed sandbox) rather than yielding nothing.
+- **Type hints ship with the package** (`py.typed`).
 
 ## Tests
 

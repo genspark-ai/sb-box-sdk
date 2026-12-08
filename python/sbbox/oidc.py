@@ -93,7 +93,17 @@ def _exchange_error(resp: httpx.Response) -> SbBoxError:
         retry_after = float(resp.headers.get("retry-after", ""))
     except ValueError:
         retry_after = None
-    err = error_for_response(resp.status_code, body, retry_after=retry_after)
+    from ._client import sent_credentials
+
+    # The token the exchange sent is replaced wherever the answer echoes it.
+    err = error_for_response(
+        resp.status_code,
+        body,
+        retry_after=retry_after,
+        headers=resp.headers,
+        text=resp.text,
+        secrets=sent_credentials(resp),
+    )
     hint = {
         401: "the OIDC token was refused: check the trust rule's issuer and subjects against the token, "
         "and that the token's audience is the rule's",
@@ -122,7 +132,7 @@ def exchange(
                 url, headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}, timeout=timeout
             )
     except httpx.HTTPError as e:
-        raise TransportError(f"POST {EXCHANGE_PATH}: {redact(e)}") from e
+        raise TransportError(f"POST {EXCHANGE_PATH}: {redact(e, [token])}") from e
     if resp.status_code != 201 and resp.status_code != 200:
         raise _exchange_error(resp)
     return ExchangedKey.from_response(resp.json())
@@ -145,7 +155,7 @@ async def aexchange(
                 url, headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}, timeout=timeout
             )
     except httpx.HTTPError as e:
-        raise TransportError(f"POST {EXCHANGE_PATH}: {redact(e)}") from e
+        raise TransportError(f"POST {EXCHANGE_PATH}: {redact(e, [token])}") from e
     if resp.status_code != 201 and resp.status_code != 200:
         raise _exchange_error(resp)
     return ExchangedKey.from_response(resp.json())

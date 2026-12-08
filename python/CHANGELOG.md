@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+What a server-side integrator — a service that calls the API on behalf of its users — still
+needed to use the SDK for every call
+([#10](https://github.com/genspark-ai/sb-box-sdk/issues/10)). Additive; the changes a 0.2
+caller can observe are under "Fixed".
+
+Handles by id
+- `client.sandboxes.ref(id)`: the handle `get(id)` returns, without the request. Its record
+  fields are empty (`state` is `None`) until `refresh()` or a lifecycle call fills them in; the
+  whole per-sandbox surface works on it.
+- `sandbox.commands.ref(exec_id, pid=None)` and `sandbox.pty.ref(exec_id, pid=None)`: handles for
+  a running command / terminal from its exec id, without a request. `kill()` on a command handle
+  without a pid looks the pid up (`GET …/commands`) first.
+
+Budgets
+- `request_timeout=` on the by-id forms (`client.sandboxes.resume / freeze / reset / rollback /
+  clone / migrate / grow_disk (id, …)`), which now take every option of the handle methods; on
+  `Sandbox.freeze` and `Sandbox.grow_disk`; on `exec`, `exec_stream`, `run_code`,
+  `commands.start`, `pty.open` and `templates.build` (defaults unchanged: 120 s, and the command
+  `timeout` + 30 s).
+- `Client(connect_timeout=10)`.
+- `wait_on_busy=False` on `reset` / `clone` / `migrate`: no wait on `503` + `Retry-After`.
+
+Pass-through
+- `extra_body=` / `extra_query=` on `create`, `freeze`, `resume`, `rollback`, `clone`, `reset`,
+  `migrate`, `grow_disk`, `set_timeout`, `exec`, `exec_stream`, `run_code`, `commands.start`,
+  `pty.open`, `templates.build` and `grant`; `extra_query=` on `sandboxes.list` and
+  `templates.list`. Top-level keys are merged into the JSON body; your key wins over the SDK's.
+- `sandboxes.list()` and `templates.list()` return a `ListResult`: still a `list`, plus
+  `.has_more` and `.raw`. `metrics()` returns one too (`.raw`).
+- Errors raised for an HTTP response carry it: `.headers` (case-insensitive) and `.body` (the
+  body text), next to `.status`. Both are redacted like the rest of the error (see "Fixed"); a
+  response that echoes no credential is carried byte for byte.
+
+Fixed
+- Redaction covers everything an error exposes. In 0.2 only the message (`str(e)`, `e.message`,
+  `repr(e)`) had `gsk-…` keys replaced by `gsk-REDACTED`: `e.detail` held the parsed body as
+  received, `e.code` and `e.request_id` were taken from it unredacted, and the OIDC token of a
+  keyless exchange was not replaced anywhere. Now `e.detail` (every string in it, at any depth;
+  mapping keys are left alone), `e.code`, `e.request_id`, `e.body`, the values of `e.headers`,
+  and `TemplateBuildError.build_error` / `.template` are redacted too, and the credential the
+  request carried (the API key, or the OIDC token of the exchange) is replaced by `[redacted]`
+  wherever the response echoes it.
+- An empty (or blank) id is refused with `ValueError` by every by-id call, sandboxes and templates
+  alike, before any request (`client.sandboxes.get("")` used to send a request to another route).
+- The connect timeout no longer follows the budget of the call. It was the call's whole budget
+  (60 s by default, 120 s for the lifecycle calls, the value of `request_timeout`, 600 s for file
+  transfer); it is now `connect_timeout` (10 s) on every call, or the call's budget when that is
+  shorter.
+- `Client(retries=0)` also turns off the `503` + `Retry-After` wait of `reset` / `clone` /
+  `migrate`: it used to wait up to 120 s regardless.
+- Lifetimes are sent as given: `set_timeout(1.5)` and `resume / rollback / create (timeout=1.5)`
+  send `1.5` (they sent `1`), and a float such as `300.0` is sent as `300.0` (it was `300`).
+  `NaN` / infinite values raise `ValueError`.
+- A `3xx` answer raises `SbBoxError` (with `.status` and `.headers["location"]`); it used to be
+  returned as if it were the result.
+- `BackgroundCommand.connect()` raises `NotFoundError` for a stream that does not exist; it used
+  to yield nothing. `result()` still goes on to `wait()`.
+- `connect(from_seq=0)` sends `from_seq=0` (from the first event); it used to send no position.
+- `files.download(path, dest)` to a path writes to a temporary file beside `dest` and renames it
+  when complete: a failed download no longer leaves an empty or partial file, and no longer
+  truncates a file that was already there.
+- `BackgroundCommand.kill()` on a handle whose pid is not known (0) looks the pid up instead of
+  sending pid 0.
+- The package ships `py.typed`, so type checkers use its annotations.
+
 ## 0.2.0 — 2026-12-08
 
 For services that drive many sandboxes from one process, plus guide parity

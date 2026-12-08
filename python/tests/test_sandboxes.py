@@ -204,7 +204,8 @@ def test_background_commands(client, api):
     assert api.connect_from_seq is None
     assert [e.kind for e in cmd.connect(from_seq=2)] and api.connect_from_seq == "2"
     gone = type(cmd)(cmd._http, cmd.sandbox_id, "gone", cmd.pid)
-    assert list(gone.connect()) == []
+    with pytest.raises(sbbox.NotFoundError):  # 0.3: a stream that does not exist is an error
+        list(gone.connect())
     cmd.kill()
     assert api.body() == {"pid": 42, "signal": 9}
     assert sb.commands.list()[0].pid == 42

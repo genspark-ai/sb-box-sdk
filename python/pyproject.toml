@@ -40,6 +40,10 @@ version = {attr = "sbbox._version.__version__"}
 [tool.setuptools.packages.find]
 include = ["sbbox*"]
 
+# PEP 561: the package ships its type hints.
+[tool.setuptools.package-data]
+sbbox = ["py.typed"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 # `pytest` runs the offline suite only; the end-to-end suite needs a real account: `pytest e2e`

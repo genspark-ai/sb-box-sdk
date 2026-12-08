@@ -21,7 +21,7 @@ USER_AGENT = f"sbbox-python-sdk/{__version__} (+https://www.genspark.ai/sb-box/d
 
 _RETRY_STATUSES = (502, 503, 504)
 _BACKOFF = (0.5, 1.0, 2.0)
-_CONNECT_TIMEOUT = 10.0
+DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_POOL_TIMEOUT = 15.0
 # Short calls (get / list / kill / set_timeout ...) and long-running calls (exec, streams, file
 # transfer, wait) ride separate connection pools, so a burst of long commands cannot keep the
@@ -89,6 +89,30 @@ def _retry_after(resp: httpx.Response) -> Optional[float]:
         return None
 
 
+def merge_body(body: Optional[Mapping[str, Any]], extra: Optional[Mapping[str, Any]]) -> Optional[Json]:
+    """The JSON body of a call with the caller's ``extra_body`` merged in.
+
+    A shallow merge of top-level keys; a key present in both takes the caller's value (and a
+    ``None`` there is sent as JSON ``null``). A call that sends no body stays without one
+    unless ``extra_body`` has keys.
+    """
+    if not extra:
+        return dict(body) if body is not None else None
+    out: Json = dict(body or {})
+    out.update({str(k): v for k, v in extra.items()})
+    return out
+
+
+def merge_query(params: Optional[Mapping[str, Any]], extra: Optional[Mapping[str, Any]]) -> Optional[Json]:
+    """The query parameters of a call with the caller's ``extra_query`` merged in (caller's keys
+    win; ``None`` values are left out)."""
+    if not extra:
+        return dict(params) if params is not None else None
+    out: Json = dict(params or {})
+    out.update({str(k): v for k, v in extra.items()})
+    return out
+
+
 def _parse_body(resp: httpx.Response) -> Any:
     if not resp.content:
         return None
@@ -104,14 +128,36 @@ def _parse_body(resp: httpx.Response) -> Any:
         return resp.text
 
 
+def sent_credentials(resp: httpx.Response) -> List[str]:
+    """The credentials the request of ``resp`` carried (API key, bearer token): what an error
+    built from the response must not hand back, should the server echo them."""
+    try:
+        sent = resp.request.headers
+    except RuntimeError:  # a response that was not produced by a request
+        return []
+    out = [sent.get("x-api-key", "")]
+    scheme, _, token = sent.get("authorization", "").partition(" ")
+    out.append(token.strip() if token else scheme)
+    return [s for s in out if s]
+
+
 def raise_for_response(resp: httpx.Response) -> None:
-    if resp.status_code < 400:
+    # Only 2xx is a result. Redirects are never followed (the API key stays on the API's
+    # origin), so a 3xx is an error like any other answer that is not the one asked for.
+    if resp.status_code < 300:
         return
+    try:
+        text = resp.text
+    except Exception:  # an undecodable body must not hide the status
+        text = ""
     raise error_for_response(
         resp.status_code,
         _parse_body(resp),
         retry_after=_retry_after(resp),
         request_id=resp.headers.get("x-request-id"),
+        headers=resp.headers,
+        text=text,
+        secrets=sent_credentials(resp),
     )
 
 
@@ -127,12 +173,14 @@ class _Core:
         user_agent_suffix: Optional[str],
         default_headers: Optional[Mapping[str, str]] = None,
         pool_timeout: Optional[float] = DEFAULT_POOL_TIMEOUT,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT,
     ) -> None:
         self.api_key = resolve_api_key(api_key)
         self.base_url = resolve_base_url(base_url)
         self.timeout = timeout
         self.retries = max(0, retries)
         self.pool_timeout = pool_timeout
+        self.connect_timeout = connect_timeout
         ua = USER_AGENT
         if user_agent_suffix:
             ua = f"{ua} {user_agent_suffix}"
@@ -161,10 +209,16 @@ class _Core:
         headers = dict(self.headers)
         # Waiting for a free connection has its own, short budget (``pool_timeout``): a request
         # that cannot get one fails fast with PoolTimeoutError instead of using up its deadline.
-        if isinstance(timeout, _NoDeadline):
-            deadline = httpx.Timeout(None, connect=_CONNECT_TIMEOUT, pool=self.pool_timeout)
-        else:
-            deadline = httpx.Timeout(timeout if timeout is not None else self.timeout, pool=self.pool_timeout)
+        # Connecting is bounded by the client's ``connect_timeout`` whatever the call's budget
+        # is: a long budget (a per-call ``request_timeout``, a command timeout) never widens
+        # it; a budget shorter than it bounds connecting too.
+        budget: Optional[float] = None
+        if not isinstance(timeout, _NoDeadline):
+            budget = float(timeout if timeout is not None else self.timeout)
+        connect = self.connect_timeout
+        if budget is not None and (connect is None or budget < connect):
+            connect = budget
+        deadline = httpx.Timeout(budget, connect=connect, pool=self.pool_timeout)
         kw: Dict[str, Any] = {
             "method": method,
             "url": self.url(path),
@@ -192,6 +246,16 @@ class _Core:
     def backoff(self, attempt: int) -> float:
         base = _BACKOFF[min(attempt, len(_BACKOFF) - 1)]
         return base + random.uniform(0, base / 4)
+
+    def busy_wait_until(self, window: float, wait_on_busy: bool) -> Optional[float]:
+        """Until when a ``503`` is waited out and the request repeated (reset / clone / migrate).
+
+        ``None`` — the 503 is raised at once — when the call says ``wait_on_busy=False`` or
+        the client was built with ``retries=0`` (no automatic repetition of any kind).
+        """
+        if not wait_on_busy or self.retries <= 0:
+            return None
+        return time.monotonic() + window
 
     def should_retry(self, attempt: int, status: Optional[int], exc: Optional[Exception]) -> bool:
         if attempt >= self.retries:
@@ -302,7 +366,7 @@ class _SyncHTTP:
         kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
         try:
             with self._long.stream(**kw) as resp:
-                if resp.status_code >= 400:
+                if resp.status_code >= 300:
                     resp.read()
                     raise_for_response(resp)
                 yield from iter_sse(resp.iter_text())
@@ -322,7 +386,7 @@ class _SyncHTTP:
         kw = self.core.build(method, path, params=params, timeout=timeout)
         try:
             with self._long.stream(**kw) as resp:
-                if resp.status_code >= 400:
+                if resp.status_code >= 300:
                     resp.read()
                     raise_for_response(resp)
                 yield from resp.iter_bytes(chunk_size)
@@ -428,7 +492,7 @@ class _AsyncHTTP:
         kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
         try:
             async with self._long.stream(**kw) as resp:
-                if resp.status_code >= 400:
+                if resp.status_code >= 300:
                     await resp.aread()
                     raise_for_response(resp)
                 async for ev in aiter_sse(resp.aiter_text()):
@@ -448,7 +512,7 @@ class _AsyncHTTP:
         kw = self.core.build(method, path, params=params, timeout=timeout)
         try:
             async with self._long.stream(**kw) as resp:
-                if resp.status_code >= 400:
+                if resp.status_code >= 300:
                     await resp.aread()
                     raise_for_response(resp)
                 async for chunk in resp.aiter_bytes(chunk_size):

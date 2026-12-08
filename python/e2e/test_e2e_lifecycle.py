@@ -70,17 +70,21 @@ def test_create_in_another_region(new_sandbox: SandboxMaker, regions: sbbox.Regi
     others = [r for r in regions.regions if r != regions.default]
     if not others:
         pytest.skip(f"the account sees one region only ({regions.regions})")
-    region = others[0]
-    try:
-        sb = new_sandbox.create(region=region)
-    except sbbox.NotFoundError as e:
-        # A region can be listed before the default template is built there.
-        if type(e) is sbbox.NotFoundError and "no ready template" in e.message:
-            pytest.skip(f"region {region!r} has no ready default template: {e.message}")
-        raise
-    assert sb.state == "running"
-    assert sb.region == region
-    assert sh(sb, "echo up").strip() == "up"
+    # A region can be listed before the default template is built there: try each in turn.
+    without_template = []
+    for region in others:
+        try:
+            sb = new_sandbox.create(region=region)
+        except sbbox.NotFoundError as e:
+            if type(e) is sbbox.NotFoundError and "no ready template" in e.message:
+                without_template.append(region)
+                continue
+            raise
+        assert sb.state == "running"
+        assert sb.region == region
+        assert sh(sb, "echo up").strip() == "up"
+        return
+    pytest.skip(f"no other region has a ready default template (tried {without_template})")
 
 
 def test_create_from_template_id(new_sandbox: SandboxMaker, shared_sandbox: sbbox.Sandbox) -> None:

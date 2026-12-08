@@ -1,21 +1,59 @@
 """Typed errors raised by the SB-Box SDK.
 
 Every error exposes ``status`` (HTTP status, 0 for transport failures), ``code``
-(the API's machine-readable code when present), ``message``, ``detail`` (the raw
+(the API's machine-readable code when present), ``message``, ``detail`` (the
 parsed body) and ``retry_after`` / ``request_id`` when the server sent them.
+An error raised for an HTTP response also carries the response itself:
+``headers`` (case-insensitive) and ``body`` (the raw body text).
+
+Everything an error exposes is redacted when the error is built: an API key
+(``gsk-…``), and the credential the request itself carried, are replaced
+wherever the response echoes them. A response that echoes none is kept as is.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any, List, Optional
+
+import httpx
 
 _KEY_RE = re.compile(r"gsk-[A-Za-z0-9._-]+")
 
 
-def redact(text: Any) -> str:
-    """Replace any API key that leaked into a string with ``gsk-REDACTED``."""
-    return _KEY_RE.sub("gsk-REDACTED", str(text))
+# A credential shorter than this is not searched for: replacing it would rewrite ordinary text.
+_MIN_SECRET = 8
+
+
+def redact(text: Any, secrets: Sequence[str] = ()) -> str:
+    """Replace any API key that leaked into a string with ``gsk-REDACTED``.
+
+    ``secrets`` are credentials to remove as well, whatever they look like (the key or the
+    OIDC token the request carried): each occurrence becomes ``[redacted]``.
+    """
+    out = str(text)
+    for secret in secrets:
+        if secret and len(secret) >= _MIN_SECRET and secret in out:
+            out = out.replace(secret, "gsk-REDACTED" if _KEY_RE.fullmatch(secret) else "[redacted]")
+    return _KEY_RE.sub("gsk-REDACTED", out)
+
+
+def redact_value(value: Any, secrets: Sequence[str] = ()) -> Any:
+    """``value`` with every string inside it redacted: the values of mappings and the items of
+    lists, at any depth. Keys, numbers, booleans and ``None`` are left alone."""
+    if isinstance(value, str):
+        return redact(value, secrets)
+    if isinstance(value, Mapping):
+        return {k: redact_value(v, secrets) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v, secrets) for v in value]
+    return value
+
+
+def _redact_headers(headers: Optional[Mapping[str, str]], secrets: Sequence[str]) -> httpx.Headers:
+    # multi_items keeps a header that was sent more than once; names are left alone.
+    return httpx.Headers([(k, redact(v, secrets)) for k, v in httpx.Headers(headers).multi_items()])
 
 
 class SbBoxError(Exception):
@@ -28,13 +66,26 @@ class SbBoxError(Exception):
         detail: Any = None,
         retry_after: Optional[float] = None,
         request_id: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        body: Optional[str] = None,
+        secrets: Sequence[str] = (),
     ) -> None:
-        self.message = redact(message)
+        # Everything kept below came from the server (or names what was sent to it), so all of
+        # it is redacted here, once: no field of the error can hand a credential back.
+        self.message = redact(message, secrets)
+        #: HTTP status of the response this error was raised for; 0 when there was none.
         self.status = status
-        self.code = code
-        self.detail = detail
+        self.code = None if code is None else redact(code, secrets)
+        #: The parsed response body (JSON when it was JSON, else the text), redacted.
+        self.detail = redact_value(detail, secrets)
         self.retry_after = retry_after
-        self.request_id = request_id
+        self.request_id = None if request_id is None else redact(request_id, secrets)
+        #: The response headers; lookups ignore case (``err.headers["retry-after"]``). Empty
+        #: when the error was not raised for an HTTP response. Values are redacted.
+        self.headers: httpx.Headers = _redact_headers(headers, secrets)
+        #: The response body as text ("" when there was none): as received, except that a
+        #: credential it echoes is redacted.
+        self.body: str = redact(body, secrets) if body else ""
         super().__init__(self.message)
 
     def __str__(self) -> str:
@@ -199,7 +250,11 @@ class TemplateBuildError(SbBoxError):
     def __init__(self, template_id: str, build_error: Optional[str], template: Any = None) -> None:
         super().__init__(f"template {template_id} failed to build: {build_error or 'unknown error'}")
         self.template_id = template_id
-        self.build_error = build_error
+        self.build_error = None if build_error is None else redact(build_error)
+        # The record is the server's text too (a build log can echo a key): rebuilt redacted.
+        raw = getattr(template, "raw", None)
+        if isinstance(raw, dict) and hasattr(type(template), "from_dict"):
+            template = type(template).from_dict(redact_value(raw))
         self.template = template
 
 
@@ -235,12 +290,28 @@ def error_for_response(
     *,
     retry_after: Optional[float] = None,
     request_id: Optional[str] = None,
+    headers: Optional[Mapping[str, str]] = None,
+    text: Optional[str] = None,
+    secrets: Sequence[str] = (),
 ) -> SbBoxError:
-    """Map an HTTP error response to the right exception class (API.md table)."""
+    """Map an HTTP error response to the right exception class (API.md table).
+
+    ``body`` is the parsed body; ``headers`` and ``text`` (the raw body text) are kept on the
+    error as ``.headers`` / ``.body``.
+    """
     message, code = _extract(body)
     if not message:
         message = f"HTTP {status}"
-    kw = dict(status=status, code=code, detail=body, retry_after=retry_after, request_id=request_id)
+    kw = dict(
+        status=status,
+        code=code,
+        detail=body,
+        retry_after=retry_after,
+        request_id=request_id,
+        headers=headers,
+        body=text if text is not None else (body if isinstance(body, str) else None),
+        secrets=secrets,
+    )
     cls: type = ServerError
     if status in (400, 422):
         cls = ValidationError
@@ -271,7 +342,8 @@ def error_for_response(
         cls = InterpreterStartFailedError
     elif status >= 500:
         cls = ServerError
-    elif status >= 400:
+    else:
+        # Any other 4xx, and a 3xx (redirects are not followed): the general API error.
         cls = SbBoxError
     err: SbBoxError = cls(message, **kw)
     return err

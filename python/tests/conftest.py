@@ -137,8 +137,14 @@ class MockAPI:
                 200,
                 {
                     "sandboxes": [{"id": "sbx-abc123", "template_id": "tpl-base", "state": "running"}],
-                    "hasMore": False,
+                    # a page size the caller passes through (``extra_query``) leaves more behind
+                    "hasMore": "limit" in q,
                 },
+            )
+        if p.startswith("/sandboxes/sbx-moved"):
+            # a redirect: never followed, never a result
+            return httpx.Response(
+                307, headers={"Location": "https://elsewhere.test" + p, "X-Request-Id": "req-307"}
             )
         if p == "/sandboxes/shared":
             return _json(200, [SBX])
@@ -147,8 +153,9 @@ class MockAPI:
                 self.freeze_polls -= 1
                 return _json(200, dict(SBX, state="freezing"))
             return _json(200, SBX)
-        if p == "/sandboxes/sbx-gone":
-            return _json(404, {"detail": "sandbox not found"})
+        if p == "/sandboxes/sbx-gone" or p.startswith("/sandboxes/sbx-gone/"):
+            # a killed sandbox answers 404 everywhere
+            return _json(404, {"detail": "sandbox not found"}, {"X-Request-Id": "req-404"})
         if p == "/sandboxes/sbx-abc123" and m == "DELETE":
             return _json(200, {"status": "killed"})
         if p == "/sandboxes/sbx-abc123/freeze":
