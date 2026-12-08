@@ -188,6 +188,11 @@ when you know it, so the write is checked against what the sandbox stored.
 - **`exec` is never retried.** On `ResultUnknownError`, look at the sandbox before running the
   command again.
 
+## Tests
+
+`pytest` runs the offline suite (`tests/`, no network). The end-to-end suite in
+[`e2e/`](e2e/README.md) runs every endpoint against a real account: `pytest e2e`.
+
 ## License
 
 MIT

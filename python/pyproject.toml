@@ -42,6 +42,11 @@ include = ["sbbox*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# `pytest` runs the offline suite only; the end-to-end suite needs a real account: `pytest e2e`
+testpaths = ["tests"]
+markers = [
+    "slow: end-to-end tests that take minutes (template builds, migrate); deselect with -m 'not slow'",
+]
 
 [tool.ruff]
 line-length = 110

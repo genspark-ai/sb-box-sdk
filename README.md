@@ -24,3 +24,5 @@ Every SDK reads the key from `SBBOX_API_KEY` (or `GSK_API_KEY`) and the base URL
 
 Each package has its own README, offline test suite and `examples/smoke.*` that exercises a real
 environment end to end (create → exec → files → run code → freeze → resume → kill).
+The full end-to-end suite — every endpoint, against a real account — is
+[`python/e2e/`](python/e2e/README.md).
