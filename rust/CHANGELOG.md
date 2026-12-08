@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.4.1 — unreleased
+
+0.4.1 (the 0.3.1 rules): what `API.md` calls "Rules added in 0.3.1", in this crate
+([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)).
+
+### Added
+- `BackgroundCommand::with_request_timeout(d)` and `PtySession::with_request_timeout(d)`: a
+  silence bound on the handle's output streams — a command's `connect`, `connect_from`,
+  `connect_with_seq` and the stream `result` follows, and a PTY's `connect`. It is the longest
+  the stream may go without receiving a byte (and the longest wait for the response headers),
+  not the life of the stream: a stream that keeps delivering runs as long as the command does.
+  When it is exceeded the stream yields `Error::Transport` (`is_transport()`, "timed out" in
+  its text) — the plain transport error; `exec_stream` keeps its `Error::ResultUnknown` —
+  drops its response and ends. `result` gives the request for the exit status that follows
+  its stream the same budget (`wait` called by itself stays unbounded). Not set: no bound, as before. It is never sent to
+  the server, and it is not taken from the sandbox handle the command handle was made from.
+
+### Fixed
+- Reading a command's `connect` / `connect_from` / `connect_with_seq` stream no longer keeps
+  the output on the handle: each chunk goes to the consumer and nowhere else, so following a
+  long-running command costs no memory beyond the chunk in hand. Before: every stdout / stderr
+  chunk a `connect*` stream yielded was also appended to the handle, and `stdout()` /
+  `stderr()` returned everything any stream of the handle (or of a clone) had yielded. After:
+  `stdout()` / `stderr()` are empty after reading `connect*`.
+- `BackgroundCommand::result` is the call that collects. It returns the whole stdout / stderr
+  of the stream it followed, and `stdout()` / `stderr()` hold the same afterwards (what
+  arrived, when the stream failed); a second `result` replaces what the handle holds. Before: it returned, and left on the handle, everything
+  the handle had seen so far — a second `result`, or a `result` after a `connect`, returned
+  the earlier output with the new appended. After: each `result` returns and leaves its own.
+
+### Verified, unchanged
+- A stream ends when its consumer does. Every streamed answer — `exec_stream`, `exec_with`,
+  a command's `connect*` / `result`, a PTY's `connect`, `files().read_stream` / `download`,
+  the WebSocket PTY, and the `blocking` mirrors — owns its response, with no background task
+  in between: dropping the stream, leaving the loop, a panic in a callback or dropping the
+  call's future releases the pool slot and closes the connection — also when `download` fails
+  locally (the destination cannot be written). A call that is made but never awaited sends no
+  request: the request goes out when the future is polled, and a stream exists once the
+  response headers are in. 0.4.0 already behaved this
+  way (the new tests pass against it); they now pin it, with a server that watches each
+  connection being closed.
+
+### Compatibility
+- `BackgroundCommand::stdout()` / `stderr()` after reading a `connect*` stream: everything the
+  stream yielded → empty. Collect the chunks yourself, or call `result`.
+- `BackgroundCommand::result` called more than once, or after a `connect*` stream: the output
+  of all of them added up → the output of that call.
+
 ## 0.4.0 — 2026-12-08
 
 0.4.0 (the 0.3 rules): what `API.md` calls "Rules added in 0.3", in this crate — which is one

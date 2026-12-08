@@ -140,6 +140,43 @@ println!("{} rows, more: {}, raw: {}", page.items.len(), page.has_more, page.raw
 `Client::builder().retries(0)` repeats nothing at all — no retry of idempotent calls and no
 wait on a busy answer — so every call is exactly one request.
 
+### Streams
+
+A stream ends when its consumer does. `exec_stream`, a command's `connect` / `connect_from` /
+`connect_with_seq`, a terminal's `connect` and `files().read_stream` each own their HTTP
+response: dropping the stream — leaving the loop early, an error, a cancelled task — releases
+its pool slot and closes the connection at once. The same holds for the calls that drive a
+stream for you (`exec_with`, `result`, `download`) when their future is dropped.
+
+```rust
+use std::time::Duration;
+use futures_util::StreamExt;
+
+let cmd = sb.commands().attach("exec-…", None)?
+    .with_request_timeout(Duration::from_secs(30));         // a silence bound, not a deadline
+let mut events = cmd.connect().await?;
+while let Some(event) = events.next().await {
+    match event? {                                          // Error::Transport after 30 s without a byte
+        sbbox::ExecEvent::Stdout(chunk) => print!("{chunk}"),
+        sbbox::ExecEvent::Done => break,
+        _ => {}
+    }
+}
+```
+
+`with_request_timeout` on a command or terminal handle bounds the silence of its streams —
+the longest gap without a byte, and the wait for the response headers — not their life: a
+stream that keeps delivering runs as long as the command does. `result` gives the request for
+the exit status that follows its stream the same budget. Without it a stream has no bound of
+its own. (A call you never `.await` sends nothing: the request goes out when the future is
+polled, and the stream exists once the response headers are in.)
+
+Reading `connect` keeps nothing: each chunk goes to you and nowhere else, so a long-running
+command costs no memory beyond the chunk in hand. `cmd.result(on_stdout, on_stderr)` is the
+call that collects — it returns the whole stdout / stderr and the exit code, and `cmd.stdout()`
+/ `cmd.stderr()` hold the same afterwards (a second `result` replaces it; one that fails
+part-way leaves what it had collected).
+
 ### Large files
 
 ```rust
@@ -291,6 +328,7 @@ jittered backoff); `create`, `exec`, `run_code` and writes are never retried, an
 | Connection pools | `.limits(PoolLimits)`, `.long_limits(PoolLimits)` | — | 100 concurrent short calls, 200 long-running ones; 20 idle connections each |
 | Pool wait | `.pool_timeout(Duration)` | — | 15 s to get a free slot, then `Error::PoolTimeout` |
 | Per-call budget | `.with_request_timeout(Duration)` on `client.sandboxes()`, a handle, `client.templates()` | — | 120 s for `create`, `freeze`, `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate`, `grow_disk`, `commands().start`, `pty().open`, `templates().build`; the command's timeout + 30 s for `exec`, `exec_stream`, `exec_with`, `run_code` |
+| Silence bound | `.with_request_timeout(Duration)` on a command or PTY handle | — | none; the longest a `connect` / `result` stream may go without a byte |
 | Per-call options | `.with_wait_on_busy(bool)`, `.with_extra_body(json)`, `.with_extra_query(pairs)`, `.with_lifetime(f64)` | — | see "Calling the API for your users" |
 
 ## Features

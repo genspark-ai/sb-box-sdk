@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::sandboxes::Sandboxes;
-use crate::sse::{events, SseEvent};
+use crate::sse::{events_of, SseEvent};
 use crate::transport::{
     call_options, Call, CallOpts, Prepared, Retry, Transport, BOOT_TIMEOUT, NO_DEADLINE,
 };
@@ -128,10 +128,49 @@ fn seq_of(ev: &SseEvent) -> Option<u64> {
     ev.id.as_deref().and_then(|s| s.parse().ok())
 }
 
+/// The error of a stream that stayed silent for longer than its bound.
+fn silent(what: &str, bound: Duration) -> Error {
+    Error::transport(format!(
+        "{what}: timed out: no data from the stream for {bound:?} (request timeout)"
+    ))
+}
+
+/// The body of a streamed answer, chunk by chunk. The stream owns the response: dropping
+/// it — at any point — drops the response and releases its pool slot.
+///
+/// With `silence`, the longest gap without a byte: when it is exceeded the stream yields
+/// one [`Error::Transport`], drops the response and ends.
+fn chunks(prepared: Prepared, silence: Option<(Duration, String)>) -> ByteStream {
+    let body = prepared.bytes_stream().map(|c| c.map_err(Error::transport));
+    let Some((bound, what)) = silence else {
+        return Box::pin(body);
+    };
+    let body: ByteStream = Box::pin(body);
+    Box::pin(futures_util::stream::unfold(Some(body), move |state| {
+        let what = what.clone();
+        async move {
+            // `None`: the stream ended or timed out; the response is gone already.
+            let mut body = state?;
+            match tokio::time::timeout(bound, body.next()).await {
+                Ok(Some(chunk)) => Some((chunk, Some(body))),
+                Ok(None) => None,
+                Err(_) => {
+                    drop(body);
+                    Some((Err(silent(&what, bound)), None))
+                }
+            }
+        }
+    }))
+}
+
 /// The response as an event stream. With `unknown` (a call with side effects that is never
 /// retried), a connection lost mid-stream is [`Error::ResultUnknown`].
-fn event_stream(prepared: Prepared, unknown: bool) -> EventStream {
-    let s = events(prepared.bytes_stream())
+fn event_stream(
+    prepared: Prepared,
+    unknown: bool,
+    silence: Option<(Duration, String)>,
+) -> EventStream {
+    let s = events_of(chunks(prepared, silence))
         .try_filter_map(|ev| std::future::ready(Ok(to_exec_event(ev))));
     if unknown {
         Box::pin(s.map_err(Error::into_result_unknown))
@@ -330,7 +369,7 @@ impl Sandbox {
                 },
             )
             .await?;
-        Ok(event_stream(prepared, true))
+        Ok(event_stream(prepared, true, None))
     }
 
     /// Run a command, handing its output to `on_stdout` / `on_stderr` chunk by chunk as it is
@@ -471,20 +510,34 @@ impl Sandbox {
         })
     }
 
-    /// Open an SSE stream that lasts as long as the server keeps it (long pool).
-    async fn sse_open(&self, suffix: &str) -> Result<Prepared> {
-        self.t
-            .execute(
-                Call::long(Retry::Never, NO_DEADLINE),
-                reqwest::Method::GET,
-                &self.p(suffix),
-                |rb| rb.header(reqwest::header::ACCEPT, "text/event-stream"),
-            )
-            .await
+    /// Open an SSE stream that lasts as long as the server keeps it (long pool) and hand
+    /// out its chunks. `silence` bounds the wait for the response headers and every gap
+    /// between two chunks; it is not a deadline on the stream and is not sent.
+    async fn sse_open(&self, suffix: &str, silence: Option<Duration>) -> Result<ByteStream> {
+        let path = self.p(suffix);
+        let open = self.t.execute(
+            Call::long(Retry::Never, NO_DEADLINE),
+            reqwest::Method::GET,
+            &path,
+            |rb| rb.header(reqwest::header::ACCEPT, "text/event-stream"),
+        );
+        let Some(bound) = silence else {
+            return Ok(chunks(open.await?, None));
+        };
+        let what = format!("GET {path}");
+        // Giving up drops the request in flight, and with it the connection.
+        let prepared = match tokio::time::timeout(bound, open).await {
+            Ok(prepared) => prepared?,
+            Err(_) => return Err(silent(&what, bound)),
+        };
+        Ok(chunks(prepared, Some((bound, what))))
     }
 
-    async fn sse_get(&self, suffix: &str) -> Result<EventStream> {
-        Ok(event_stream(self.sse_open(suffix).await?, false))
+    async fn sse_get(&self, suffix: &str, silence: Option<Duration>) -> Result<EventStream> {
+        let body = self.sse_open(suffix, silence).await?;
+        Ok(Box::pin(events_of(body).try_filter_map(|ev| {
+            std::future::ready(Ok(to_exec_event(ev)))
+        })))
     }
 }
 
@@ -507,6 +560,7 @@ impl Commands<'_> {
             info,
             seen: Arc::default(),
             found: Arc::default(),
+            silence: None,
         })
     }
     /// A handle to a command that is already running, from its exec id — no request. The
@@ -520,6 +574,7 @@ impl Commands<'_> {
             sb: self.sb.plain(),
             seen: Arc::default(),
             found: Arc::default(),
+            silence: None,
         })
     }
     /// `GET commands`.
@@ -547,14 +602,15 @@ impl Commands<'_> {
     }
 }
 
-/// Output of a background command seen so far by its `connect*` streams.
+/// The output the last `result` call of a background command collected.
 #[derive(Debug, Default)]
 struct Seen {
     stdout: String,
     stderr: String,
 }
 
-/// A running background command. Clones share the output seen so far.
+/// A running background command. Clones share the output the last
+/// [`result`](BackgroundCommand::result) collected.
 #[derive(Debug, Clone)]
 pub struct BackgroundCommand {
     sb: Sandbox,
@@ -562,9 +618,37 @@ pub struct BackgroundCommand {
     seen: Arc<Mutex<Seen>>,
     /// The pid `kill` looked up, when the handle was made without one.
     found: Arc<OnceLock<i64>>,
+    /// The silence bound of the output streams, when one was set.
+    silence: Option<Duration>,
 }
 
 impl BackgroundCommand {
+    /// The same handle with `timeout` as the silence bound of its output streams —
+    /// `connect`, `connect_from`, `connect_with_seq` and the stream [`result`](Self::result)
+    /// follows: the longest the stream may go without receiving a byte, which also bounds
+    /// the wait for the response headers. It is not the life of the stream: one that
+    /// keeps delivering runs as long as the command does. When it is exceeded the stream
+    /// fails with [`Error::Transport`] ([`Error::is_transport`]) and its response is
+    /// dropped. [`result`](Self::result) gives the request for the exit status that
+    /// follows its stream the same budget. Without it a stream has no bound of its own.
+    /// It is never sent to the server, and the other calls of the handle (`wait`,
+    /// `input`, `kill` …) ignore it.
+    ///
+    /// ```no_run
+    /// # async fn demo(sb: sbbox::Sandbox) -> sbbox::Result<()> {
+    /// use std::time::Duration;
+    /// let cmd = sb
+    ///     .commands()
+    ///     .attach("exec-…", None)?
+    ///     .with_request_timeout(Duration::from_secs(30)); // give up after 30 s of silence
+    /// let out = cmd.result(|_| {}, |_| {}).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.silence = Some(timeout);
+        self
+    }
+
     pub fn exec_id(&self) -> &str {
         &self.info.exec_id
     }
@@ -592,11 +676,14 @@ impl BackgroundCommand {
             .await?;
         Ok(())
     }
-    /// Standard output seen so far by `connect*` / [`result`](Self::result) on this handle.
+    /// The standard output the last [`result`](Self::result) on this handle (or a clone)
+    /// collected; empty before one. Reading a `connect*` stream does not fill it: a stream
+    /// hands each chunk to its consumer and keeps nothing.
     pub fn stdout(&self) -> String {
         self.seen().stdout.clone()
     }
-    /// Standard error seen so far by `connect*` / [`result`](Self::result) on this handle.
+    /// The standard error the last [`result`](Self::result) collected (see
+    /// [`stdout`](Self::stdout)).
     pub fn stderr(&self) -> String {
         self.seen().stderr.clone()
     }
@@ -608,41 +695,79 @@ impl BackgroundCommand {
     /// Attaches to the output stream (handing each chunk to `on_stdout` / `on_stderr`; pass
     /// `|_| {}` for a stream you do not follow), then asks for the exit status. Output
     /// produced before this handle attached is only included while the server still holds it.
+    ///
+    /// This is the call that collects: the returned [`CommandResult`] holds the whole
+    /// stdout / stderr of the stream it followed, and [`stdout`](Self::stdout) /
+    /// [`stderr`](Self::stderr) hold the same afterwards (what arrived, when the stream
+    /// failed). A second call replaces what the handle holds; it does not add to it. To
+    /// follow a long-running command without keeping its output, read
+    /// [`connect`](Self::connect) instead.
     pub async fn result(
         &self,
         mut on_stdout: impl FnMut(&str),
         mut on_stderr: impl FnMut(&str),
     ) -> Result<CommandResult> {
-        match self.connect().await {
-            Ok(mut events) => {
-                while let Some(ev) = events.next().await {
-                    match ev? {
-                        ExecEvent::Stdout(d) => on_stdout(&d),
-                        ExecEvent::Stderr(d) => on_stderr(&d),
-                        _ => {}
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let followed = match self.connect().await {
+            Ok(mut events) => loop {
+                match events.next().await {
+                    Some(Ok(ExecEvent::Stdout(d))) => {
+                        on_stdout(&d);
+                        stdout.push_str(&d);
                     }
+                    Some(Ok(ExecEvent::Stderr(d))) => {
+                        on_stderr(&d);
+                        stderr.push_str(&d);
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => break Err(e),
+                    None => break Ok(()),
                 }
-            }
+            },
             // The server already reaped the stream: there is nothing left to follow.
-            Err(e) if e.is_not_found() => {}
-            Err(e) => return Err(e),
-        }
-        let exit_code = self.wait().await?;
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(e),
+        };
+        // The handle holds what this call collected — also when the stream failed.
+        *self.seen() = Seen {
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+        };
+        followed?;
+        // The silence bound of the stream is the budget of the request that follows it.
+        let exit_code = match self.silence {
+            Some(bound) => match tokio::time::timeout(bound, self.wait()).await {
+                Ok(code) => code?,
+                Err(_) => {
+                    let what = format!("POST {}", self.wait_path());
+                    return Err(Error::transport(format!(
+                        "{what}: timed out: no answer within {bound:?} (request timeout)"
+                    )));
+                }
+            },
+            None => self.wait().await?,
+        };
         Ok(CommandResult {
-            stdout: self.stdout(),
-            stderr: self.stderr(),
+            stdout,
+            stderr,
             exit_code,
             extra: Default::default(),
         })
     }
-    /// Block until exit; returns the exit code.
+    fn wait_path(&self) -> String {
+        self.sb.p(&format!("commands/{}/wait", self.info.exec_id))
+    }
+    /// Block until exit; returns the exit code. It waits as long as the command runs:
+    /// [`with_request_timeout`](Self::with_request_timeout) does not bound it (it bounds
+    /// the wait [`result`](Self::result) makes).
     pub async fn wait(&self) -> Result<i32> {
         let v: Value = self
             .sb
             .t
             .json_with(
                 reqwest::Method::POST,
-                &self.sb.p(&format!("commands/{}/wait", self.info.exec_id)),
+                &self.wait_path(),
                 Some(&json!({})),
                 Call::long(Retry::Never, NO_DEADLINE),
             )
@@ -711,30 +836,12 @@ impl BackgroundCommand {
             Some(seq) => format!("commands/{}/connect?from_seq={seq}", self.info.exec_id),
             None => format!("commands/{}/connect", self.info.exec_id),
         };
-        let prepared = self.sb.sse_open(&suffix).await?;
-        let seen = self.seen.clone();
-        Ok(Box::pin(events(prepared.bytes_stream()).try_filter_map(
-            move |ev| {
-                let seq = seq_of(&ev);
-                let ev = to_exec_event(ev);
-                match &ev {
-                    Some(ExecEvent::Stdout(d)) => {
-                        seen.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .stdout
-                            .push_str(d);
-                    }
-                    Some(ExecEvent::Stderr(d)) => {
-                        seen.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .stderr
-                            .push_str(d);
-                    }
-                    _ => {}
-                }
-                std::future::ready(Ok(ev.map(|e| (seq, e))))
-            },
-        )))
+        let body = self.sb.sse_open(&suffix, self.silence).await?;
+        // Each chunk goes to the consumer and nowhere else: the stream keeps nothing.
+        Ok(Box::pin(events_of(body).try_filter_map(|ev| {
+            let seq = seq_of(&ev);
+            std::future::ready(Ok(to_exec_event(ev).map(|e| (seq, e))))
+        })))
     }
 }
 
@@ -1026,6 +1133,7 @@ impl Pty<'_> {
         Ok(PtySession {
             sb: self.sb.plain(),
             info,
+            silence: None,
         })
     }
 
@@ -1037,6 +1145,7 @@ impl Pty<'_> {
         Ok(PtySession {
             info: self.sb.process(exec_id, pid, "pty().attach")?,
             sb: self.sb.plain(),
+            silence: None,
         })
     }
 
@@ -1059,9 +1168,22 @@ impl Pty<'_> {
 pub struct PtySession {
     sb: Sandbox,
     info: ProcessInfo,
+    /// The silence bound of `connect`, when one was set.
+    silence: Option<Duration>,
 }
 
 impl PtySession {
+    /// The same handle with `timeout` as the silence bound of [`connect`](Self::connect):
+    /// the longest the stream may go without receiving a byte, which also bounds the wait
+    /// for the response headers — not the life of the stream. When it is exceeded the
+    /// stream fails with [`Error::Transport`] and its response is dropped. Without it the
+    /// stream has no bound of its own. It is never sent to the server; `input`, `resize`
+    /// and `kill` ignore it.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.silence = Some(timeout);
+        self
+    }
+
     pub fn exec_id(&self) -> &str {
         &self.info.exec_id
     }
@@ -1110,7 +1232,7 @@ impl PtySession {
     /// Attach to output ([`ExecEvent::Data`] / [`ExecEvent::Exit`]).
     pub async fn connect(&self) -> Result<EventStream> {
         self.sb
-            .sse_get(&format!("pty/{}/connect", self.info.exec_id))
+            .sse_get(&format!("pty/{}/connect", self.info.exec_id), self.silence)
             .await
     }
 }
