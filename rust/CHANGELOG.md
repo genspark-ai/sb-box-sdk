@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 — unreleased
+## 0.4.1 — 2026-12-08
 
 0.4.1 (the 0.3.1 rules): what `API.md` calls "Rules added in 0.3.1", in this crate
 ([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)).

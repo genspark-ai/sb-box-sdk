@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — unreleased
+## 0.3.1 — 2026-12-08
 
 Streams ([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)). The requests a 0.3.0
 caller sends are unchanged.

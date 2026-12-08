@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — unreleased
+## 0.3.1 — 2026-12-08
 
 Streams that end when their consumer does, and a bound on a silent command or terminal stream
 ([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)). Existing calls keep compiling.
