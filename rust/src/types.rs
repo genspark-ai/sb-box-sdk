@@ -8,6 +8,40 @@ use serde_json::{Map, Value};
 /// Map of extra, unmodelled fields.
 pub type Extra = Map<String, Value>;
 
+/// A list answer with its envelope (`list_page`, `metrics_page`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Page<T> {
+    /// The rows — what the plain `list` / `metrics` call returns.
+    pub items: Vec<T>,
+    /// The answer's `hasMore`; `false` when the answer has none.
+    pub has_more: bool,
+    /// The decoded answer exactly as received: the whole object, or the array when the
+    /// server answers a bare one.
+    pub raw: Value,
+}
+
+impl<T: serde::de::DeserializeOwned> Page<T> {
+    /// From a decoded answer whose rows are under `key` (or are the answer itself).
+    pub(crate) fn from_value(raw: Value, key: &str) -> crate::Result<Self> {
+        let rows = match &raw {
+            Value::Array(_) => raw.clone(),
+            other => other
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![])),
+        };
+        let items = serde_json::from_value(rows)
+            .map_err(|e| crate::Error::transport(format!("malformed response: {e}")))?;
+        let has_more = raw.get("hasMore").and_then(Value::as_bool).unwrap_or(false);
+        Ok(Self {
+            items,
+            has_more,
+            raw,
+        })
+    }
+}
+
 // ---------------------------------------------------------------- account
 
 /// `GET /regions`.
@@ -358,6 +392,32 @@ pub struct SandboxInfo {
 }
 
 impl SandboxInfo {
+    /// The record of a handle made from an id alone: nothing but the id is known.
+    pub(crate) fn unfetched(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            template_id: None,
+            state: String::new(),
+            region: None,
+            port_url: None,
+            domain: None,
+            created_at: None,
+            started_at: None,
+            frozen_at: None,
+            timeout_at: None,
+            cpu_count: None,
+            memory_mb: None,
+            disk_size_gb: None,
+            idle_timeout: None,
+            versions: Vec::new(),
+            metadata: Map::new(),
+            traffic_access_token: None,
+            is_owner: None,
+            has_write: None,
+            extra: Extra::new(),
+        }
+    }
+
     /// Public URL for `port`, built from `port_url`.
     pub fn port_url(&self, port: u16) -> Option<String> {
         self.port_url

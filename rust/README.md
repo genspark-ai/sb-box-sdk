@@ -6,7 +6,7 @@ commands, files, a stateful code interpreter and terminals over one API key.
 
 ```toml
 [dependencies]
-genspark-sbbox = "0.3"
+genspark-sbbox = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -44,12 +44,12 @@ the [user guide](https://www.genspark.ai/sb-box/docs).
 | Area | Calls |
 |---|---|
 | Account | `client.regions()`, `client.limits()`, `client.usage(days)` |
-| Templates | `client.templates().build(..)`, `.wait_ready(id, ..)`, `.list()`, `.shared()`, `.get(id)`, `.delete(id)`, `.grant / .grants / .revoke` |
-| Sandboxes | `client.sandboxes().create(..)`, `.list(&states)`, `.shared()`, `.get(id)`, `.kill(id)`, `.freeze(id, wait)`, `.resume(id, timeout)`, `.rollback(id, version, ..)`, `.clone_sandbox(id, version, metadata)`, `.set_timeout(id, secs)`, `.reset(id)`, `.metrics(id, start, end)`, `.grow_disk(id, gb, apply)`, `.migrate(id, &target)`; the same on a handle (`sb.grow_disk(40, None)`, `sb.migrate(&MigrateTarget::id("tpl-…"))`) |
-| Commands | `sb.exec(cmd, &opts)`, `sb.exec_with(cmd, &opts, on_stdout, on_stderr)` (output handed to closures as it arrives, same `CommandResult`), `sb.exec_stream(cmd, &opts)` (a `Stream` of `ExecEvent`), `sb.commands().start(..)` → `input / close / wait / kill / connect / result` |
+| Templates | `client.templates().build(..)`, `.wait_ready(id, ..)`, `.list()`, `.list_page()`, `.shared()`, `.get(id)`, `.delete(id)`, `.grant / .grants / .revoke` |
+| Sandboxes | `client.sandboxes().create(..)`, `.list(&states)`, `.list_page(&states)`, `.shared()`, `.get(id)`, `.attach(id)` (a handle without a request), `.kill(id)`, `.freeze(id, wait)`, `.resume(id, timeout)`, `.rollback(id, version, ..)`, `.clone_sandbox(id, version, metadata)`, `.set_timeout(id, secs)`, `.reset(id)`, `.metrics(id, start, end)`, `.metrics_page(id, start, end)`, `.grow_disk(id, gb, apply)`, `.migrate(id, &target)`; the same on a handle (`sb.grow_disk(40, None)`, `sb.migrate(&MigrateTarget::id("tpl-…"))`) |
+| Commands | `sb.exec(cmd, &opts)`, `sb.exec_with(cmd, &opts, on_stdout, on_stderr)` (output handed to closures as it arrives, same `CommandResult`), `sb.exec_stream(cmd, &opts)` (a `Stream` of `ExecEvent`), `sb.commands().start(..)` → `input / close / wait / kill / connect / result`; `sb.commands().attach(exec_id, pid)` for a command that is already running |
 | Code | `sb.run_code(code, &opts)` — stateful interpreter with `context_id`, rich `results` (text / html / png / …) |
 | Files | `sb.files().write / write_text / write_stream / upload / write_many / read / read_text / read_stream / download / list` |
-| PTY | `sb.pty().open(..)` → `input / resize / kill / connect`; `sb.pty().connect_ws(..)` with the `ws` feature |
+| PTY | `sb.pty().open(..)` → `input / resize / kill / connect`; `sb.pty().attach(exec_id, pid)`; `sb.pty().connect_ws(..)` with the `ws` feature |
 
 `sb.exec` accepts a `&str` (run through `/bin/sh -c`) or an argv slice (`&["ls", "-la"]`).
 A non-zero exit code is returned in `CommandResult::exit_code`, not raised; only a timeout
@@ -90,11 +90,61 @@ slot within `pool_timeout` fails with `Error::PoolTimeout`; nothing was sent.
 your own. Pooling is then yours: the SDK sets no bound for a client you supply unless you also
 set `.limits(..)` / `.long_limits(..)`.
 
+### Calling the API for your users
+
+A service that keeps sandbox ids in its own store does not need the record to act on one:
+
+```rust
+let sb = client.sandboxes().attach("sbx-…")?;              // no request
+let out = sb.exec("make test", &ExecOptions::default()).await?;
+let cmd = sb.commands().attach("exec-…", None)?;           // a command started earlier
+cmd.kill(None).await?;                                      // looks the pid up, then kills
+```
+
+An attached handle knows only its id (`state()` is `""`, `port_url(..)` is `None`) until
+`refresh()` or a lifecycle call whose answer is the record fills it in; nothing fetches the
+record on its own. An unknown or killed sandbox shows as `Error::NotFound` on the first call
+that reaches the API.
+
+Per-call options are set on the service or on a handle and apply to the calls made through
+that value; set them on a clone to scope them to one call:
+
+```rust
+use std::time::Duration;
+
+// A budget for one call (the default is 120 s for lifecycle and start calls, the command's timeout + 30 s
+// for exec / exec_stream / run_code). It is never sent to the server.
+sb.clone().with_request_timeout(Duration::from_secs(15)).exec("true", &ExecOptions::default()).await?;
+
+// clone_sandbox / reset / migrate wait out a 503 + Retry-After for up to 120 s; ask for the 503 instead.
+match sb.clone().with_wait_on_busy(false).reset().await {
+    Err(e) if e.status() == Some(503) => println!("busy, retry in {:?}", e.retry_after()),
+    other => { other?; }
+}
+
+// What the SDK does not model yet: top-level body fields (yours win) and query parameters.
+client.sandboxes()
+    .with_extra_body(serde_json::json!({"newField": "value"}))
+    .with_extra_query([("dryRun", true)])
+    .create(&CreateSandboxRequest::base())
+    .await?;
+
+// A fractional lifetime, sent as given.
+sb.clone().with_lifetime(1.5).set_timeout(0).await?;       // {"timeout":1.5}
+
+// A list with its envelope.
+let page = client.sandboxes().list_page(&["running"]).await?;
+println!("{} rows, more: {}, raw: {}", page.items.len(), page.has_more, page.raw);
+```
+
+`Client::builder().retries(0)` repeats nothing at all — no retry of idempotent calls and no
+wait on a busy answer — so every call is exactly one request.
+
 ### Large files
 
 ```rust
 sb.files().upload("/data/dataset.tar", "dataset.tar", None).await?;       // streamed; length checked
-sb.files().download("/data/out.parquet", "out.parquet", None).await?;     // streamed to disk
+sb.files().download("/data/out.parquet", "out.parquet", None).await?;     // streamed to disk; complete or absent
 
 let mut chunks = sb.files().read_stream("/var/log/app.log", None).await?; // Stream of Bytes
 while let Some(chunk) = chunks.next().await {
@@ -107,6 +157,9 @@ while let Some(chunk) = chunks.next().await {
 chunked transfer encoding unless you pass `size`; pass it when you know it, so the write is
 checked against what the sandbox stored (`Error::IncompleteWrite`).
 `write_many(files, user, concurrency)` writes several files at once (4 at a time by default).
+`download` writes to a temporary file beside the destination and renames it when the whole
+file has arrived: a failed download leaves no file behind and does not touch one that was
+already there.
 
 ### Things worth knowing
 
@@ -197,6 +250,7 @@ Everything returns `sbbox::Result<T>`; `sbbox::Error` has one variant per API co
 | `MemoryExpired { recovery }` | 428 — snapshot expired; `reset` boots from disk |
 | `Validation { errors }` | 400 / 422 |
 | `Server`, `ClientDisconnected`, `Transport` | 5xx / 499 / network |
+| `Api` | the general API error: an answer that is neither a result nor one of the above — a `4xx` with no variant of its own (`405`, `418`, `429`; `e.retry_after()` when the server sent `Retry-After`) or a `3xx` (redirects are not followed; `Location` is in `body().headers`) |
 | `ResultUnknown` | the connection broke after an `exec` / `exec_stream` / `exec_with` / `run_code` request was sent: the command may have run. Counts as a transport error (`e.is_transport()`); these calls are never retried for you |
 | `PoolTimeout` | no free slot in the pool within `pool_timeout`; nothing was sent. Counts as a transport error (`e.is_transport()`) |
 | `IncompleteWrite { path, expected, written }` | a file write stored a different number of bytes than were sent |
@@ -205,11 +259,20 @@ Everything returns `sbbox::Result<T>`; `sbbox::Error` has one variant per API co
 | `Oidc` | keyless access: the OIDC token could not be obtained, or the key it bought expired and cannot be renewed |
 | `TemplateBuild`, `WaitTimeout`, `Config` | client-side |
 
-Every API variant carries an `ApiErrorBody` (`status`, `code`, `message`, raw `detail`,
-`retry_after`, `request_id`); `e.status()`, `e.code()`, `e.is_not_found()` are shortcuts.
+Every API variant carries an `ApiErrorBody`: `status`, `code`, `message`, the parsed `detail`,
+`retry_after`, `request_id`, and the answer itself — `headers` (a `HeaderMap`; lookups ignore
+case) and `body` (the response text, JSON or not). `e.status()`, `e.code()`,
+`e.headers()`, `e.is_not_found()` are shortcuts; `e.body()` is `None` for an error that was not
+made from a response (transport failures, client-side checks). Redaction covers
+everything an error exposes: `Display`, `Debug` (`{:?}`), `message`, `code`, every string value
+in `detail`, `body` and the header values went through it when the error was built, so an
+error can be logged as is. An API key (a `gsk-…` token) reads `gsk-REDACTED`; any other
+credential the request itself carried — an API key that is not of that form, the OIDC token of
+a keyless exchange — reads `[redacted]` (looked for only when it is 8 characters or longer).
+Nothing else is changed: an answer that echoes no credential is carried byte for byte.
 Idempotent calls retry automatically on connection errors and 502/503/504 (3 attempts,
-jittered backoff); `create`, `exec`, `run_code` and writes are never retried. API keys are
-redacted from every error message.
+jittered backoff); `create`, `exec`, `run_code` and writes are never retried, and neither is a
+`3xx`.
 
 ## Configuration
 
@@ -219,20 +282,23 @@ redacted from every error message.
 | Keyless (OIDC) | `.oidc_token(source)`, `Client::from_oidc(source)` | — | instead of an API key: the token is exchanged for a short-lived key |
 | Base URL | `.base_url(..)` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | Timeout | `.timeout(Duration)` | — | 60 s per request |
-| Retries | `.retries(n)` | — | 3 |
+| Retries | `.retries(n)` | — | 3; `0` repeats nothing, the wait on `503` + `Retry-After` included |
+| Connect timeout | `.connect_timeout(Duration)` | — | 10 s on the clients the SDK builds; no per-call budget raises it |
 | User agent | `.user_agent_suffix(..)` | — | `sbbox-rust-sdk/<version>` |
-| HTTP client | `.http_client(reqwest::Client)`, `.long_http_client(reqwest::Client)` | — | default rustls clients, one per pool |
+| HTTP client | `.http_client(reqwest::Client)`, `.long_http_client(reqwest::Client)` | — | default rustls clients, one per pool, that follow no redirect (a client you supply keeps its own connect timeout and redirect policy) |
 | Extra headers | `.default_header(name, value)`, `.default_headers(..)` | — | added to every request (not `X-Api-Key` / `User-Agent`) |
 | Request hook | `.request_hook(\|req\| ..)` | — | runs on every request before it is sent, e.g. to refresh a credential |
 | Connection pools | `.limits(PoolLimits)`, `.long_limits(PoolLimits)` | — | 100 concurrent short calls, 200 long-running ones; 20 idle connections each |
 | Pool wait | `.pool_timeout(Duration)` | — | 15 s to get a free slot, then `Error::PoolTimeout` |
-| Boot timeout | `client.sandboxes().with_request_timeout(Duration)`, `sb.with_request_timeout(Duration)` | — | 120 s for `create`, `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate` |
+| Per-call budget | `.with_request_timeout(Duration)` on `client.sandboxes()`, a handle, `client.templates()` | — | 120 s for `create`, `freeze`, `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate`, `grow_disk`, `commands().start`, `pty().open`, `templates().build`; the command's timeout + 30 s for `exec`, `exec_stream`, `exec_with`, `run_code` |
+| Per-call options | `.with_wait_on_busy(bool)`, `.with_extra_body(json)`, `.with_extra_query(pairs)`, `.with_lifetime(f64)` | — | see "Calling the API for your users" |
 
 ## Features
 
 - `blocking` — `sbbox::blocking::Client` / `Sandbox`, a synchronous wrapper for scripts and tests
   (`exec_with`, `grow_disk`, `migrate`, `upload_file`, `download_file`, `read_file_stream`,
-  `write_files` included; background commands and `write_stream` through `as_async()`).
+  `write_files`, `attach_sandbox`, the `*_page` lists and the `with_*` per-call options
+  included; background commands and `write_stream` through `as_async()`).
 - `ws` — `sb.pty().connect_ws(..)`: an interactive terminal over WebSocket (`tokio-tungstenite`).
 
 ## Examples

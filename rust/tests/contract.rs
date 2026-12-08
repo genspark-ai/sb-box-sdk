@@ -3020,3 +3020,1942 @@ async fn keyless_ws_pty() {
     ));
     assert_eq!(*ws_keys.lock().unwrap(), ["gsk-key-1", "gsk-key-2"]);
 }
+
+// ---------------------------------------------------------------------------------------
+// 0.4.0 (the 0.3 rules of API.md): handles by id, budgets on every call, pass-through,
+// list envelopes, errors that carry the answer, and the fixes. Asserted on the requests
+// the mock received.
+// ---------------------------------------------------------------------------------------
+
+/// [`Api`] plus the routes the 0.3 rules touch; `delay` slows every answer down.
+#[derive(Default)]
+struct V4 {
+    base: Api,
+    delay: Option<Duration>,
+}
+
+impl V4 {
+    fn answer(&self, req: &Request) -> ResponseTemplate {
+        let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
+        let full = req.url.path();
+        match (req.method.as_str(), full) {
+            ("GET", "/v1/sandboxes") => {
+                return ok(json!({
+                    "sandboxes": [{"id": "sbx-1", "state": "running"}],
+                    "hasMore": true, "nextCursor": "c1"}))
+            }
+            ("GET", "/v1/templates") => {
+                return ok(json!({"templates": [{"id": "tpl-1", "status": "ready"}]}))
+            }
+            ("POST", "/v1/templates/build") => {
+                return ok(json!({"templateId": "tpl-9", "status": "building"}))
+            }
+            ("PUT", "/v1/templates/tpl-1/grants/bob") => return ok(json!({"status": "ok"})),
+            _ => {}
+        }
+        let Some(rest) = full.strip_prefix("/v1/sandboxes/sbx-1") else {
+            return self.base.respond(req);
+        };
+        match (req.method.as_str(), rest) {
+            ("POST", "/freeze") => ok(record("sbx-1", "frozen")),
+            ("POST", "/migrate") => ok(json!({"sandbox": record("sbx-1", "running"),
+                "migration": {"fromTemplateId": "tpl-1", "toTemplateId": "tpl-new",
+                              "changed": ["guestImage"]}})),
+            ("GET", "/commands") => ok(json!([
+                {"execId": "other", "pid": 41},
+                {"execId": "bg1", "pid": 42, "sandboxId": "sbx-1"}])),
+            ("POST", "/commands/bg1/input") => ok(json!({"written": 1})),
+            (
+                "POST",
+                "/commands/kill"
+                | "/commands/send-stdin"
+                | "/commands/bg1/close"
+                | "/pty/p1/input"
+                | "/pty/p1/resize"
+                | "/pty/p1/kill",
+            ) => ok(json!({"status": "ok"})),
+            ("GET", "/commands/gone/connect") => {
+                ResponseTemplate::new(404).set_body_json(json!({"detail": "exec not found"}))
+            }
+            ("POST", "/commands/gone/wait") => ok(json!({"exitCode": 0})),
+            ("GET", "/metrics") => ok(json!([{"timestampUnix": 1, "cpuUsedPct": 2.5}])),
+            ("PUT", "/grants/bob") => ok(json!({"status": "ok"})),
+            ("GET", "/grants") => ok(json!([])),
+            ("DELETE", "/grants/bob" | "") => ok(json!({"status": "killed"})),
+            _ => self.base.respond(req),
+        }
+    }
+}
+
+impl Respond for V4 {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let resp = self.answer(req);
+        match self.delay {
+            Some(d) => resp.set_delay(d),
+            None => resp,
+        }
+    }
+}
+
+async fn v4_server_with(delay: Option<Duration>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(V4 {
+            delay,
+            ..V4::default()
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn v4_server() -> MockServer {
+    v4_server_with(None).await
+}
+
+/// Every request the mock received, as `METHOD /path[?query]` below `/v1`.
+async fn wire(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let path = r.url.path();
+            let path = path.strip_prefix("/v1").unwrap_or(path);
+            match r.url.query() {
+                Some(q) => format!("{} {path}?{q}", r.method),
+                None => format!("{} {path}", r.method),
+            }
+        })
+        .collect()
+}
+
+/// The last request the mock received.
+async fn last(server: &MockServer) -> Request {
+    server.received_requests().await.unwrap().pop().unwrap()
+}
+
+/// The body of the last request, as text and as JSON.
+async fn last_body(server: &MockServer) -> (String, Value) {
+    let req = last(server).await;
+    let text = String::from_utf8(req.body.clone()).unwrap();
+    let value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    (text, value)
+}
+
+const SB: &str = "/sandboxes/sbx-1";
+
+// ---------- handles by id ----------
+
+#[tokio::test]
+async fn attach_makes_no_request_and_has_only_the_id() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    assert_eq!((sb.id(), sb.state()), ("sbx-1", ""));
+    let info = sb.info();
+    assert!(info.template_id.is_none() && info.region.is_none() && info.created_at.is_none());
+    assert!(info.versions.is_empty() && info.metadata.is_empty() && info.extra.is_empty());
+    assert!(info.port_url.is_none() && sb.port_url(80).is_none());
+    // The same holds for the handles of a running command and of a terminal.
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    assert_eq!((cmd.exec_id(), cmd.pid()), ("bg1", Some(42)));
+    assert!(cmd.stdout().is_empty() && cmd.stderr().is_empty());
+    let unknown_pid = sb.commands().attach("bg1", None).unwrap();
+    assert_eq!(unknown_pid.pid(), None);
+    let pty = sb.pty().attach("p1", None).unwrap();
+    assert_eq!((pty.exec_id(), pty.pid()), ("p1", None));
+    // An empty id is refused on the client.
+    for bad in ["", "  "] {
+        assert!(matches!(c.sandboxes().attach(bad), Err(Error::Config(_))));
+        assert!(matches!(
+            sb.commands().attach(bad, None),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(sb.pty().attach(bad, None), Err(Error::Config(_))));
+    }
+    assert!(wire(&server).await.is_empty(), "attach sends nothing");
+}
+
+#[tokio::test]
+async fn an_attached_handle_runs_the_whole_surface_without_fetching_the_record() {
+    let server = v4_server().await;
+    let tmp = Scratch::new("attach");
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let o = ExecOptions::default();
+    assert_eq!(sb.exec("echo hi", &o).await.unwrap().stdout, "hi\n");
+    let mut events = sb.exec_stream("x", &o).await.unwrap();
+    let mut n = 0;
+    while let Some(ev) = events.next().await {
+        ev.unwrap();
+        n += 1;
+    }
+    assert_eq!(n, 4);
+    assert_eq!(
+        sb.exec_with("x", &o, |_| {}, |_| {})
+            .await
+            .unwrap()
+            .exit_code,
+        3
+    );
+    let code = sb.run_code("1+1", &RunCodeOptions::default()).await;
+    assert_eq!(code.unwrap().text(), Some("2"));
+    assert_eq!(sb.files().write("/f", "abc", None).await.unwrap(), 3);
+    assert_eq!(&sb.files().read("/f", None).await.unwrap()[..], b"x");
+    assert_eq!(
+        sb.files()
+            .download("/big", tmp.path("f"), None)
+            .await
+            .unwrap(),
+        100
+    );
+    sb.files().list("/", None).await.unwrap();
+    assert_eq!(
+        sb.commands().start("cat", &o).await.unwrap().exec_id(),
+        "bg1"
+    );
+    assert_eq!(sb.commands().list().await.unwrap()[1].pid, Some(42));
+    sb.commands().kill(42, None).await.unwrap();
+    sb.commands().send_stdin(42, "x").await.unwrap();
+    let pty = sb.pty().open(&PtyOptions::default()).await.unwrap();
+    assert_eq!(pty.exec_id(), "p1");
+    sb.set_timeout(60).await.unwrap();
+    assert_eq!(sb.metrics(None, None).await.unwrap().len(), 1);
+    c.sandboxes()
+        .grant("sbx-1", "bob", &GrantRequest::default())
+        .await
+        .unwrap();
+    sb.kill().await.unwrap();
+    let w = wire(&server).await;
+    assert_eq!(w[0], format!("POST {SB}/exec"));
+    assert!(
+        !w.contains(&format!("GET {SB}")),
+        "an attached handle must not fetch the record: {w:?}"
+    );
+
+    // The record is filled in by the lifecycle calls whose answer is the record …
+    let before = w.len();
+    let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+    sb.resume(None).await.unwrap();
+    assert_eq!(
+        (sb.state(), sb.info().region.as_deref()),
+        ("running", Some("westus2"))
+    );
+    let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+    assert_eq!(sb.freeze(true).await.unwrap().state, "frozen");
+    assert_eq!(sb.state(), "frozen");
+    assert!(sb.grow_disk(40, None).await.unwrap().done());
+    assert_eq!(sb.info().disk_size_gb, Some(40));
+    assert_eq!(sb.clone_sandbox(0, None).await.unwrap().id(), "sbx-2");
+    assert_eq!(sb.reset().await.unwrap().state, "running");
+    sb.rollback(0, None).await.unwrap();
+    let target = MigrateTarget::id("tpl-new");
+    assert_eq!(sb.migrate(&target).await.unwrap().changed, ["guestImage"]);
+    let w = wire(&server).await;
+    assert!(!w[before..].contains(&format!("GET {SB}")), "{w:?}");
+    // … and by refresh, the one GET the caller asks for.
+    let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+    assert_eq!(sb.refresh().await.unwrap().state, "running");
+    assert!(sb.port_url(80).unwrap().starts_with("https://80-"));
+    assert_eq!(last(&server).await.url.path(), "/v1/sandboxes/sbx-1");
+
+    // The id is not checked: an unknown sandbox shows on the first call that reaches the API.
+    let gone = c.sandboxes().attach("sbx-gone").unwrap();
+    let before = wire(&server).await.len();
+    assert!(gone.exec("x", &o).await.unwrap_err().is_not_found());
+    assert_eq!(
+        wire(&server).await[before..],
+        ["POST /sandboxes/sbx-gone/exec"]
+    );
+}
+
+#[tokio::test]
+async fn attached_command_and_pty_handles_go_by_exec_id() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+
+    // With a pid: every call is the one request it stands for.
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    assert_eq!(cmd.input("x").await.unwrap(), 1);
+    cmd.close().await.unwrap();
+    assert_eq!(cmd.wait().await.unwrap(), 7);
+    let r = cmd.result(|_| {}, |_| {}).await.unwrap();
+    assert_eq!((r.stdout.as_str(), r.exit_code), ("bg", 7));
+    cmd.kill(None).await.unwrap();
+    assert_eq!(last_body(&server).await.1, json!({"pid": 42, "signal": 9}));
+    assert_eq!(
+        wire(&server).await,
+        [
+            format!("POST {SB}/commands/bg1/input"),
+            format!("POST {SB}/commands/bg1/close"),
+            format!("POST {SB}/commands/bg1/wait"),
+            format!("GET {SB}/commands/bg1/connect"),
+            format!("POST {SB}/commands/bg1/wait"),
+            format!("POST {SB}/commands/kill"),
+        ]
+    );
+
+    // Without a pid: kill reads the command list once, remembers the pid, then kills.
+    let before = wire(&server).await.len();
+    let cmd = sb.commands().attach("bg1", None).unwrap();
+    let twin = cmd.clone();
+    cmd.kill(Some(15)).await.unwrap();
+    assert_eq!(last_body(&server).await.1, json!({"pid": 42, "signal": 15}));
+    assert_eq!((cmd.pid(), twin.pid()), (Some(42), Some(42)));
+    cmd.kill(None).await.unwrap();
+    twin.kill(None).await.unwrap();
+    assert_eq!(
+        wire(&server).await[before..],
+        [
+            format!("GET {SB}/commands"),
+            format!("POST {SB}/commands/kill"),
+            format!("POST {SB}/commands/kill"),
+            format!("POST {SB}/commands/kill"),
+        ]
+    );
+
+    // No row with that exec id: not found, made on the client, and no kill is sent.
+    let before = wire(&server).await.len();
+    let e = sb
+        .commands()
+        .attach("nope", None)
+        .unwrap()
+        .kill(None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::NotFound { .. }), "{e:?}");
+    assert_eq!(e.status(), Some(404));
+    let body = e.body().unwrap();
+    assert!(body.headers.is_empty() && body.body.is_empty());
+    assert_eq!(
+        wire(&server).await[before..],
+        [format!("GET {SB}/commands")]
+    );
+
+    // A terminal: input, resize, kill and connect go by the exec id.
+    let before = wire(&server).await.len();
+    let pty = sb.pty().attach("p1", None).unwrap();
+    pty.input("ls\n").await.unwrap();
+    pty.resize(30, 100).await.unwrap();
+    let mut events = pty.connect().await.unwrap();
+    assert!(matches!(events.next().await, Some(Ok(ExecEvent::Data(_)))));
+    drop(events);
+    pty.kill().await.unwrap();
+    assert_eq!(
+        wire(&server).await[before..],
+        [
+            format!("POST {SB}/pty/p1/input"),
+            format!("POST {SB}/pty/p1/resize"),
+            format!("GET {SB}/pty/p1/connect"),
+            format!("POST {SB}/pty/p1/kill"),
+        ]
+    );
+}
+
+// ---------- budgets ----------
+
+#[tokio::test]
+async fn every_listed_call_takes_a_request_timeout() {
+    // Every answer takes 300 ms.
+    let server = v4_server_with(Some(Duration::from_millis(300))).await;
+    let c = builder(&server).retries(0).build().unwrap();
+    let short = Duration::from_millis(60);
+    let o = ExecOptions::default();
+    let build = TemplateBuildRequest {
+        image: Some("ubuntu:24.04".into()),
+        ..Default::default()
+    };
+
+    // Shorter than the server takes: each call gives up on its own deadline.
+    let svc = c.sandboxes().with_request_timeout(short);
+    let mut sb = c
+        .sandboxes()
+        .attach("sbx-1")
+        .unwrap()
+        .with_request_timeout(short);
+    let errors = [
+        svc.create(&CreateSandboxRequest::base()).await.err(),
+        svc.freeze("sbx-1", true).await.err(),
+        svc.grow_disk("sbx-1", 40, None).await.err(),
+        sb.freeze(true).await.err(),
+        sb.grow_disk(40, None).await.err(),
+        sb.exec("x", &o).await.err(),
+        sb.exec_stream("x", &o).await.err(),
+        sb.exec_with("x", &o, |_| {}, |_| {}).await.err(),
+        sb.run_code("1", &RunCodeOptions::default()).await.err(),
+        sb.commands().start("x", &o).await.err(),
+        sb.pty().open(&PtyOptions::default()).await.err(),
+        c.templates()
+            .with_request_timeout(short)
+            .build(&build)
+            .await
+            .err(),
+    ];
+    for (i, e) in errors.iter().enumerate() {
+        assert!(
+            matches!(e, Some(e) if e.is_transport()),
+            "call {i} did not time out: {e:?}"
+        );
+    }
+    // exec / exec_stream / run_code: the request may have been acted on.
+    assert!(matches!(errors[5], Some(Error::ResultUnknown(_))));
+    // The budget is not sent: the command's own timeout is unchanged.
+    let reqs = server.received_requests().await.unwrap();
+    let exec = reqs.iter().find(|r| r.url.path().ends_with("/exec"));
+    let body: Value = serde_json::from_slice(&exec.unwrap().body).unwrap();
+    assert_eq!(
+        body,
+        json!({"command": ["/bin/sh", "-c", "x"], "timeout": 60})
+    );
+    // Calls that take no budget keep the client's timeout.
+    sb.set_timeout(60).await.unwrap();
+
+    // Without one, the budgets are the contract's — 120 s, and the command timeout + 30 s —
+    // whatever the client's own timeout is: here it is shorter than the server takes.
+    let c = builder(&server)
+        .timeout(Duration::from_millis(100))
+        .retries(0)
+        .build()
+        .unwrap();
+    let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+    c.sandboxes()
+        .create(&CreateSandboxRequest::base())
+        .await
+        .unwrap();
+    sb.freeze(true).await.unwrap();
+    sb.grow_disk(40, None).await.unwrap();
+    sb.exec("x", &o).await.unwrap();
+    sb.exec_with("x", &o, |_| {}, |_| {}).await.unwrap();
+    sb.run_code("1", &RunCodeOptions::default()).await.unwrap();
+    c.templates().build(&build).await.unwrap();
+    sb.commands().start("x", &o).await.unwrap();
+    sb.pty().open(&PtyOptions::default()).await.unwrap();
+    // Calls without a budget of their own do follow the client's timeout.
+    assert!(sb.set_timeout(60).await.unwrap_err().is_transport());
+    let long = sb.clone().with_request_timeout(Duration::from_secs(5));
+    long.commands().start("x", &o).await.unwrap();
+    long.pty().open(&PtyOptions::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_connect_timeout_is_the_clients_whatever_the_budget() {
+    // TEST-NET-1 (RFC 5737): nothing answers, so connecting ends by the connect timeout —
+    // or at once where there is no route. Either way no budget stretches it.
+    let c = Client::builder()
+        .api_key(KEY)
+        .base_url("http://192.0.2.1:81/v1")
+        .timeout(Duration::from_secs(40))
+        .connect_timeout(Duration::from_millis(300))
+        .retries(0)
+        .build()
+        .unwrap();
+    let sb = c
+        .sandboxes()
+        .attach("sbx-1")
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(40));
+    let started = std::time::Instant::now();
+    // A call with a per-call budget, one with the client's, one with no deadline at all.
+    assert!(sb.exec("x", &ExecOptions::default()).await.is_err());
+    assert!(c.regions().await.is_err());
+    let cmd = sb.commands().attach("bg1", None).unwrap();
+    assert!(cmd.wait().await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "connecting followed a budget: {:?}",
+        started.elapsed()
+    );
+}
+
+async fn always_busy(server: &MockServer) {
+    for call in ["clone", "reset", "migrate"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/sandboxes/sbx-1/{call}")))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "7")
+                    .insert_header("X-Request-Id", "req-busy")
+                    .set_body_raw(r#"{"detail": "busy"}"#, "application/json"),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+}
+
+/// The `503` of a busy call, as the caller must see it.
+fn assert_busy(e: Error) {
+    assert!(matches!(e, Error::Server { .. }), "{e:?}");
+    assert_eq!(e.status(), Some(503));
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(7)));
+    assert_eq!(e.headers().unwrap().get("retry-after").unwrap(), "7");
+    let body = e.body().unwrap();
+    assert_eq!(body.request_id.as_deref(), Some("req-busy"));
+    assert_eq!(body.body, r#"{"detail": "busy"}"#);
+}
+
+#[tokio::test]
+async fn wait_on_busy_false_returns_the_503_after_one_request() {
+    let server = v4_server().await;
+    always_busy(&server).await;
+    let c = builder(&server).build().unwrap();
+    let target = MigrateTarget::id("tpl-new");
+    let started = std::time::Instant::now();
+
+    let svc = c.sandboxes().with_wait_on_busy(false);
+    assert_busy(svc.clone_sandbox("sbx-1", 0, None).await.unwrap_err());
+    assert_busy(svc.reset("sbx-1").await.unwrap_err());
+    assert_busy(svc.migrate("sbx-1", &target).await.unwrap_err());
+    assert_eq!(
+        wire(&server).await,
+        [
+            format!("POST {SB}/clone"),
+            format!("POST {SB}/reset"),
+            format!("POST {SB}/migrate"),
+        ],
+        "exactly one request each"
+    );
+
+    let mut sb = c
+        .sandboxes()
+        .attach("sbx-1")
+        .unwrap()
+        .with_wait_on_busy(false);
+    assert_busy(sb.clone_sandbox(0, None).await.unwrap_err());
+    assert_busy(sb.reset().await.unwrap_err());
+    assert_busy(sb.migrate(&target).await.unwrap_err());
+    assert_eq!(wire(&server).await.len(), 6);
+    // Nothing waited for the 7 s the server asked for.
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn retries_zero_repeats_nothing_not_even_the_wait_on_busy() {
+    let server = v4_server().await;
+    always_busy(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/regions"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let c = builder(&server).retries(0).build().unwrap();
+    let target = MigrateTarget::id("tpl-new");
+    let started = std::time::Instant::now();
+    let svc = c.sandboxes();
+    assert_busy(svc.clone_sandbox("sbx-1", 0, None).await.unwrap_err());
+    assert_busy(svc.reset("sbx-1").await.unwrap_err());
+    assert_busy(svc.migrate("sbx-1", &target).await.unwrap_err());
+    assert_eq!(c.regions().await.unwrap_err().status(), Some(503));
+    assert_eq!(
+        wire(&server).await,
+        [
+            format!("POST {SB}/clone"),
+            format!("POST {SB}/reset"),
+            format!("POST {SB}/migrate"),
+            "GET /regions".to_owned(),
+        ]
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// `503` + `Retry-After` once, then the record.
+struct BusyOnce(AtomicUsize);
+
+impl Respond for BusyOnce {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return ResponseTemplate::new(503)
+                .insert_header("Retry-After", "0.1")
+                .set_body_json(json!({"detail": "busy"}));
+        }
+        ResponseTemplate::new(200).set_body_json(record("sbx-1", "running"))
+    }
+}
+
+#[tokio::test]
+async fn wait_on_busy_is_on_by_default() {
+    let server = v4_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/sandboxes/sbx-1/reset"))
+        .respond_with(BusyOnce(AtomicUsize::new(0)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().with_wait_on_busy(true);
+    assert_eq!(sb.reset("sbx-1").await.unwrap().state, "running");
+    assert_eq!(wire(&server).await.len(), 2);
+}
+
+// ---------- pass-through ----------
+
+#[tokio::test]
+async fn extra_body_and_extra_query_are_merged_on_every_listed_call() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let extra = json!({"x": 1, "nothing": null});
+    let svc = c
+        .sandboxes()
+        .with_extra_body(extra.clone())
+        .with_extra_query([("q", "a b")]);
+    let mut sb = c
+        .sandboxes()
+        .attach("sbx-1")
+        .unwrap()
+        .with_extra_body(extra.clone())
+        .with_extra_query([("q", "a b")]);
+    let o = ExecOptions::default();
+    let target = MigrateTarget::id("tpl-new");
+    let build = TemplateBuildRequest {
+        image: Some("ubuntu:24.04".into()),
+        ..Default::default()
+    };
+
+    // (what the SDK builds, by route) — every call is made, then every request is checked.
+    svc.create(&CreateSandboxRequest::base()).await.unwrap();
+    svc.freeze("sbx-1", true).await.unwrap();
+    svc.resume("sbx-1", Some(60)).await.unwrap();
+    svc.rollback("sbx-1", 2, None).await.unwrap();
+    svc.clone_sandbox("sbx-1", 1, None).await.unwrap();
+    svc.reset("sbx-1").await.unwrap();
+    svc.migrate("sbx-1", &target).await.unwrap();
+    svc.grow_disk("sbx-1", 40, None).await.unwrap();
+    svc.set_timeout("sbx-1", 30).await.unwrap();
+    svc.grant("sbx-1", "bob", &GrantRequest::default())
+        .await
+        .unwrap();
+    let by_id = [
+        ("POST /sandboxes", json!({"templateName": "base"})),
+        ("POST /sandboxes/sbx-1/freeze", json!({})),
+        ("POST /sandboxes/sbx-1/resume", json!({"timeout": 60})),
+        ("POST /sandboxes/sbx-1/rollback", json!({"version": 2})),
+        ("POST /sandboxes/sbx-1/clone", json!({"version": 1})),
+        ("POST /sandboxes/sbx-1/reset", json!({})),
+        (
+            "POST /sandboxes/sbx-1/migrate",
+            json!({"templateId": "tpl-new"}),
+        ),
+        (
+            "PATCH /sandboxes/sbx-1/resources",
+            json!({"diskSizeGB": 40}),
+        ),
+        ("POST /sandboxes/sbx-1/timeout", json!({"timeout": 30})),
+        ("PUT /sandboxes/sbx-1/grants/bob", json!({})),
+    ];
+    sb.freeze(true).await.unwrap();
+    sb.resume(None).await.unwrap();
+    sb.rollback(0, None).await.unwrap();
+    sb.clone_sandbox(0, None).await.unwrap();
+    sb.reset().await.unwrap();
+    sb.migrate(&target).await.unwrap();
+    sb.grow_disk(40, None).await.unwrap();
+    sb.set_timeout(30).await.unwrap();
+    sb.exec("x", &o).await.unwrap();
+    drop(sb.exec_stream("x", &o).await.unwrap());
+    sb.run_code("1", &RunCodeOptions::default()).await.unwrap();
+    let cmd = sb.commands().start("x", &o).await.unwrap();
+    let pty = sb.pty().open(&PtyOptions::default()).await.unwrap();
+    c.templates()
+        .with_extra_body(extra.clone())
+        .with_extra_query([("q", "a b")])
+        .build(&build)
+        .await
+        .unwrap();
+    c.templates()
+        .with_extra_body(extra.clone())
+        .with_extra_query([("q", "a b")])
+        .grant("tpl-1", "bob", &GrantRequest::default())
+        .await
+        .unwrap();
+    let argv = json!(["/bin/sh", "-c", "x"]);
+    let on_handle = [
+        ("POST /sandboxes/sbx-1/freeze", json!({})),
+        ("POST /sandboxes/sbx-1/resume", json!({})),
+        ("POST /sandboxes/sbx-1/rollback", json!({"version": 0})),
+        ("POST /sandboxes/sbx-1/clone", json!({"version": 0})),
+        ("POST /sandboxes/sbx-1/reset", json!({})),
+        (
+            "POST /sandboxes/sbx-1/migrate",
+            json!({"templateId": "tpl-new"}),
+        ),
+        (
+            "PATCH /sandboxes/sbx-1/resources",
+            json!({"diskSizeGB": 40}),
+        ),
+        ("POST /sandboxes/sbx-1/timeout", json!({"timeout": 30})),
+        (
+            "POST /sandboxes/sbx-1/exec",
+            json!({"command": argv, "timeout": 60}),
+        ),
+        (
+            "POST /sandboxes/sbx-1/sse/exec",
+            json!({"command": argv, "timeout": 60}),
+        ),
+        (
+            "POST /sandboxes/sbx-1/run-code",
+            json!({"code": "1", "language": "python", "timeout": 60}),
+        ),
+        (
+            "POST /sandboxes/sbx-1/commands/start",
+            json!({"command": argv}),
+        ),
+        (
+            "POST /sandboxes/sbx-1/pty",
+            json!({"command": ["/bin/bash"], "rows": 24, "cols": 80}),
+        ),
+        ("POST /templates/build", json!({"image": "ubuntu:24.04"})),
+        ("PUT /templates/tpl-1/grants/bob", json!({})),
+    ];
+    let reqs = server.received_requests().await.unwrap();
+    let lines = wire(&server).await;
+    assert_eq!(reqs.len(), by_id.len() + on_handle.len(), "{lines:?}");
+    for (i, (line, built)) in by_id.iter().chain(on_handle.iter()).enumerate() {
+        assert_eq!(lines[i], format!("{line}?q=a+b"), "call {i}");
+        let mut want = built.clone();
+        want["x"] = json!(1);
+        want["nothing"] = Value::Null;
+        let got: Value = serde_json::from_slice(&reqs[i].body).unwrap();
+        assert_eq!(got, want, "call {i}: {line}");
+        assert_eq!(
+            header_of(&reqs[i], "content-type").as_deref(),
+            Some("application/json"),
+            "call {i}: {line}"
+        );
+    }
+
+    // The control calls on a running process and the handles a call returns take neither.
+    let before = reqs.len();
+    cmd.input("x").await.unwrap();
+    pty.resize(1, 1).await.unwrap();
+    let made = svc.create(&CreateSandboxRequest::base()).await.unwrap();
+    made.exec("x", &o).await.unwrap();
+    sb.files().write("/f", "abc", None).await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    for (i, want) in [
+        Some(json!({"data": "x"})),
+        Some(json!({"rows": 1, "cols": 1})),
+        None,
+        Some(json!({"command": argv, "timeout": 60})),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = &reqs[before + i];
+        if i != 2 {
+            assert_eq!(req.url.query().filter(|q| q.contains("q=")), None, "{i}");
+        }
+        if let Some(want) = want {
+            let got: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(got, want, "call {i}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_callers_keys_win_and_no_body_stays_no_body() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let o = ExecOptions::default();
+
+    // A key present in both: the caller's whole value (a shallow merge).
+    sb.clone()
+        .with_extra_body(json!({"timeout": 5, "command": ["true"], "envVars": {"A": "1"}}))
+        .exec("x", &o)
+        .await
+        .unwrap();
+    assert_eq!(
+        last_body(&server).await.1,
+        json!({"command": ["true"], "timeout": 5, "envVars": {"A": "1"}})
+    );
+
+    // freeze sends no body — also with an empty object; with keys, the body is that object.
+    for none in [None, Some(json!({})), Some(Value::Null)] {
+        let mut h = sb.clone();
+        if let Some(extra) = none {
+            h = h.with_extra_body(extra);
+        }
+        h.freeze(true).await.unwrap();
+        let req = last(&server).await;
+        assert!(req.body.is_empty() && req.url.query().is_none());
+        assert_eq!(header_of(&req, "content-type"), None);
+        assert_eq!(header_of(&req, "content-length").as_deref(), Some("0"));
+    }
+    sb.clone()
+        .with_extra_body(json!({"reason": "idle"}))
+        .freeze(true)
+        .await
+        .unwrap();
+    let req = last(&server).await;
+    assert_eq!(req.body, br#"{"reason":"idle"}"#);
+    assert_eq!(
+        header_of(&req, "content-type").as_deref(),
+        Some("application/json")
+    );
+    // reset sends `{}` as it always did, and the caller's fields when there are some.
+    sb.clone().reset().await.unwrap();
+    assert_eq!(last_body(&server).await.0, "{}");
+    sb.clone()
+        .with_extra_body(json!({"hard": true}))
+        .reset()
+        .await
+        .unwrap();
+    assert_eq!(last_body(&server).await.0, r#"{"hard":true}"#);
+
+    // Query: the caller's parameter replaces the SDK's, on lists too; values are text.
+    let svc = c
+        .sandboxes()
+        .with_extra_query([("state", "frozen")])
+        .with_extra_query([("state", "frozen"), ("limit", "5")]);
+    svc.list(&["running", "starting"]).await.unwrap();
+    assert_eq!(
+        last(&server).await.url.query(),
+        Some("state=frozen&limit=5")
+    );
+    svc.list_page(&["running"]).await.unwrap();
+    assert_eq!(
+        last(&server).await.url.query(),
+        Some("state=frozen&limit=5")
+    );
+    let flags = c.templates().with_extra_query([("all", true)]);
+    flags.list().await.unwrap();
+    assert_eq!(last(&server).await.url.query(), Some("all=true"));
+    flags.list_page().await.unwrap();
+    assert_eq!(last(&server).await.url.query(), Some("all=true"));
+    // Without extra parameters the URL is what it was.
+    c.sandboxes().list(&["running", "starting"]).await.unwrap();
+    assert_eq!(
+        last(&server).await.url.query(),
+        Some("state=running,starting")
+    );
+
+    // Extra fields that are not an object are refused before anything is sent.
+    let before = wire(&server).await.len();
+    let e = sb.clone().with_extra_body(json!([1])).exec("x", &o).await;
+    assert!(matches!(e, Err(Error::Config(_))), "{e:?}");
+    assert_eq!(wire(&server).await.len(), before);
+}
+
+#[tokio::test]
+async fn lifetimes_go_on_the_wire_as_given() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let svc = c.sandboxes();
+    let sb = svc.attach("sbx-1").unwrap();
+
+    // Whole seconds are what they were, byte for byte.
+    sb.set_timeout(300).await.unwrap();
+    assert_eq!(last_body(&server).await.0, r#"{"timeout":300}"#);
+    sb.set_timeout(0).await.unwrap();
+    assert_eq!(last_body(&server).await.0, r#"{"timeout":0}"#);
+    sb.clone().resume(Some(600)).await.unwrap();
+    assert_eq!(last_body(&server).await.0, r#"{"timeout":600}"#);
+    sb.clone().resume(None).await.unwrap();
+    assert_eq!(last_body(&server).await.0, "{}");
+    svc.create(&CreateSandboxRequest::template("py312").timeout(3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        last_body(&server).await.0,
+        r#"{"templateName":"py312","timeout":3600}"#
+    );
+
+    // A lifetime is sent as given: a fraction keeps it, an integral float is still a float.
+    for (given, text) in [(1.5, "1.5"), (300.0, "300.0"), (0.25, "0.25"), (0.0, "0.0")] {
+        let want = format!(r#"{{"timeout":{text}}}"#);
+        sb.clone()
+            .with_lifetime(given)
+            .set_timeout(0)
+            .await
+            .unwrap();
+        assert_eq!(last_body(&server).await.0, want);
+        svc.clone()
+            .with_lifetime(given)
+            .set_timeout("sbx-1", 9)
+            .await
+            .unwrap();
+        assert_eq!(last_body(&server).await.0, want);
+        sb.clone().with_lifetime(given).resume(None).await.unwrap();
+        assert_eq!(last_body(&server).await.0, want);
+        svc.clone()
+            .with_lifetime(given)
+            .resume("sbx-1", Some(9))
+            .await
+            .unwrap();
+        assert_eq!(last_body(&server).await.0, want);
+        sb.clone()
+            .with_lifetime(given)
+            .rollback(0, None)
+            .await
+            .unwrap();
+        let (bytes, body) = last_body(&server).await;
+        assert!(bytes.contains(&format!(r#""timeout":{text}"#)), "{bytes}");
+        assert_eq!(body, json!({"version": 0, "timeout": given}));
+        svc.clone()
+            .with_lifetime(given)
+            .create(&CreateSandboxRequest::base().timeout(9))
+            .await
+            .unwrap();
+        let (bytes, body) = last_body(&server).await;
+        assert!(bytes.contains(&format!(r#""timeout":{text}"#)), "{bytes}");
+        assert_eq!(body, json!({"templateName": "base", "timeout": given}));
+    }
+    // The handle a call returns does not keep the lifetime.
+    let made = svc
+        .clone()
+        .with_lifetime(1.5)
+        .create(&CreateSandboxRequest::base())
+        .await
+        .unwrap();
+    made.set_timeout(7).await.unwrap();
+    assert_eq!(last_body(&server).await.0, r#"{"timeout":7}"#);
+
+    // Not a finite number: refused on the client.
+    let before = wire(&server).await.len();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let h = sb.clone().with_lifetime(bad);
+        assert!(matches!(h.set_timeout(1).await, Err(Error::Config(_))));
+        assert!(matches!(
+            h.clone().resume(None).await,
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            h.clone().rollback(0, None).await,
+            Err(Error::Config(_))
+        ));
+        let svc = svc.clone().with_lifetime(bad);
+        let made = svc.create(&CreateSandboxRequest::base()).await;
+        assert!(matches!(made, Err(Error::Config(_))));
+    }
+    assert_eq!(wire(&server).await.len(), before);
+}
+
+// ---------- lists ----------
+
+#[tokio::test]
+async fn list_pages_keep_the_envelope_and_lists_are_unchanged() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let rows = c.sandboxes().list(&[]).await.unwrap();
+    let page = c.sandboxes().list_page(&[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        (page.items[0].id.as_str(), rows[0].id.as_str()),
+        ("sbx-1", "sbx-1")
+    );
+    assert!(page.has_more);
+    assert_eq!(
+        page.raw,
+        json!({"sandboxes": [{"id": "sbx-1", "state": "running"}],
+               "hasMore": true, "nextCursor": "c1"})
+    );
+    c.sandboxes()
+        .list_page(&["running", "frozen"])
+        .await
+        .unwrap();
+    assert_eq!(
+        last(&server).await.url.query(),
+        Some("state=running,frozen")
+    );
+
+    // GET /templates has no `hasMore` today.
+    let page = c.templates().list_page().await.unwrap();
+    assert_eq!(c.templates().list().await.unwrap().len(), 1);
+    assert_eq!((page.items[0].id.as_str(), page.has_more), ("tpl-1", false));
+    assert_eq!(
+        page.raw,
+        json!({"templates": [{"id": "tpl-1", "status": "ready"}]})
+    );
+
+    // metrics: the array as received.
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let raw = json!([{"timestampUnix": 1, "cpuUsedPct": 2.5}]);
+    for page in [
+        sb.metrics_page(Some(1), Some(2)).await.unwrap(),
+        c.sandboxes()
+            .metrics_page("sbx-1", Some(1), Some(2))
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(page.items[0].cpu_used_pct, Some(2.5));
+        assert_eq!((page.has_more, &page.raw), (false, &raw));
+        assert_eq!(last(&server).await.url.query(), Some("start=1&end=2"));
+    }
+    assert_eq!(sb.metrics(None, None).await.unwrap().len(), 1);
+
+    // A server that answers a bare array: the rows are the answer.
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([{"id": "sbx-9", "state": "frozen"}])),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let page = c.sandboxes().list_page(&[]).await.unwrap();
+    assert_eq!((page.items[0].id.as_str(), page.has_more), ("sbx-9", false));
+    assert_eq!(page.raw, json!([{"id": "sbx-9", "state": "frozen"}]));
+}
+
+// ---------- errors carry the answer ----------
+
+/// A raw HTTP/1.1 server that answers every request with what `answer` makes of the
+/// request head (lower-cased), then closes the connection after `hold`. Returns its address.
+async fn raw_server(answer: fn(&str) -> Vec<u8>, hold: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let _ = sock.write_all(&answer(&head)).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(hold).await;
+                // Dropping the socket closes the connection.
+            });
+        }
+    });
+    addr
+}
+
+/// The head of a 100-byte answer and its first 10 bytes.
+fn ten_of_a_hundred(_: &str) -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 100\r\n\r\n0123456789".to_vec()
+}
+
+#[tokio::test]
+async fn errors_carry_status_headers_and_the_raw_body() {
+    let server = v4_server().await;
+    let text = r#"{"detail": {"code": "sb_box_spec_limit",  "message": "too big"}}"#;
+    Mock::given(method("PATCH"))
+        .and(path("/v1/sandboxes/sbx-1/resources"))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .insert_header("X-Trace", "trace-1")
+                .insert_header("X-Request-Id", "req-1")
+                .set_body_raw(text, "application/json"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes/sbx-1/metrics"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_raw("<html>upstream exploded</html>", "text/html"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/sandboxes/sbx-1/sse/exec"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("X-Trace", "trace-2")
+                .set_body_raw(r#"{"detail":"no"}"#, "application/json"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/sandboxes/sbx-1"))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let c = builder(&server).retries(0).build().unwrap();
+    let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+    let o = ExecOptions::default();
+
+    // A plain call: the class by status and code, as before, and the answer itself.
+    let e = sb.grow_disk(999, None).await.unwrap_err();
+    assert!(matches!(e, Error::Limit { .. }), "{e:?}");
+    let body = e.body().unwrap();
+    assert_eq!((body.status, body.body.as_str()), (409, text));
+    // Lookups ignore case; every header is there.
+    assert_eq!(body.headers.get("x-trace").unwrap(), "trace-1");
+    assert_eq!(body.headers.get("X-TRACE").unwrap(), "trace-1");
+    assert_eq!(
+        body.headers.get("content-type").unwrap(),
+        "application/json"
+    );
+    assert_eq!(e.headers().unwrap().get("x-request-id").unwrap(), "req-1");
+    assert_eq!(body.detail["detail"]["message"], "too big");
+    // Neither is part of the error's text.
+    let shown = e.to_string();
+    assert!(
+        !shown.contains("trace-1") && !shown.contains("detail"),
+        "{shown}"
+    );
+
+    // A body that is not JSON is kept as received.
+    let e = sb.metrics(None, None).await.unwrap_err();
+    let body = e.body().unwrap();
+    assert_eq!(body.status, 500);
+    assert_eq!(body.body, "<html>upstream exploded</html>");
+    assert_eq!(body.headers.get("content-type").unwrap(), "text/html");
+    // No body at all: the empty string.
+    let e = sb.kill().await.unwrap_err();
+    assert!(e.is_not_found());
+    assert_eq!(e.body().unwrap().body, "");
+    assert!(!e.headers().unwrap().is_empty());
+
+    // Streamed calls: an event stream, a command's stream, a file stream, a download.
+    let e = sb.exec_stream("x", &o).await.err().unwrap();
+    assert!(matches!(e, Error::Forbidden { .. }), "{e:?}");
+    let body = e.body().unwrap();
+    assert_eq!(
+        (body.status, body.body.as_str()),
+        (403, r#"{"detail":"no"}"#)
+    );
+    assert_eq!(body.headers.get("x-trace").unwrap(), "trace-2");
+    let e = sb.exec_with("x", &o, |_| {}, |_| {}).await.unwrap_err();
+    assert_eq!(e.headers().unwrap().get("x-trace").unwrap(), "trace-2");
+    let gone = sb.commands().attach("gone", None).unwrap();
+    let e = gone.connect().await.err().unwrap();
+    assert_eq!(e.body().unwrap().body, r#"{"detail":"exec not found"}"#);
+    let e = sb
+        .files()
+        .read_stream("/missing", None)
+        .await
+        .err()
+        .unwrap();
+    let body = e.body().unwrap();
+    assert_eq!(
+        (body.status, body.body.as_str()),
+        (404, r#"{"detail":"file not found"}"#)
+    );
+    assert!(body.headers.contains_key("content-type"));
+    let tmp = Scratch::new("errors");
+    let e = sb.files().download("/missing", tmp.path("f"), None).await;
+    assert_eq!(
+        e.unwrap_err().body().unwrap().body,
+        r#"{"detail":"file not found"}"#
+    );
+
+    // An error that was not made from a response has no answer to carry.
+    for e in [
+        c.sandboxes().attach("").unwrap_err(),
+        Client::builder()
+            .api_key(KEY)
+            .base_url("http://127.0.0.1:1/v1")
+            .retries(0)
+            .build()
+            .unwrap()
+            .regions()
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(e.body().is_none() && e.headers().is_none() && e.status().is_none());
+    }
+}
+
+#[tokio::test]
+async fn keyless_exchange_errors_carry_the_answer() {
+    let ex = Keyless::new();
+    ex.state().status = 503;
+    let server = ex.serve().await;
+    let e = ex
+        .client(&server, "tok-1")
+        .sandboxes()
+        .get("sbx-1")
+        .await
+        .unwrap_err();
+    let body = e.body().unwrap();
+    assert_eq!(
+        (body.status, body.body.as_str()),
+        (503, r#"{"detail":"come back"}"#)
+    );
+    assert_eq!(body.headers.get("retry-after").unwrap(), "5");
+    // The single exchange, too.
+    let base = keyless_base(&server);
+    let e = sbbox::exchange_oidc_token("tok-1", Some(&base))
+        .await
+        .unwrap_err();
+    assert_eq!(e.headers().unwrap().get("Retry-After").unwrap(), "5");
+    assert_eq!(e.body().unwrap().body, r#"{"detail":"come back"}"#);
+    // A redirect of the exchange is an error, not followed.
+    ex.state().status = 307;
+    let e = sbbox::exchange_oidc_token("tok-1", Some(&base))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Api { .. }), "{e:?}");
+    assert_eq!(e.status(), Some(307));
+}
+
+#[cfg(feature = "ws")]
+#[tokio::test]
+async fn a_refused_websocket_handshake_carries_the_answer() {
+    let addr = raw_server(|head| {
+        assert!(head.contains("upgrade: websocket"), "{head}");
+        let body = r#"{"detail":"sandbox not found"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nx-request-id: req-ws\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }, Duration::ZERO)
+    .await;
+    let c = Client::builder()
+        .api_key(KEY)
+        .base_url(format!("http://{addr}/v1"))
+        .build()
+        .unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let e = sb
+        .pty()
+        .connect_ws(&PtyOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, Error::NotFound { .. }), "{e:?}");
+    let body = e.body().unwrap();
+    assert_eq!(body.status, 404);
+    assert_eq!(body.headers.get("X-Request-Id").unwrap(), "req-ws");
+    assert_eq!(body.request_id.as_deref(), Some("req-ws"));
+    assert_eq!(body.body, r#"{"detail":"sandbox not found"}"#);
+}
+
+// ---------- fixes ----------
+
+#[tokio::test]
+async fn a_4xx_with_no_class_of_its_own_is_the_general_error_and_is_not_retried() {
+    let server = v4_server().await;
+    for (status, route) in [(429, "regions"), (405, "limits"), (418, "usage")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/{route}")))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "3")
+                    .set_body_raw(r#"{"detail":"slow down"}"#, "application/json"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    // The default client retries idempotent reads — on 502/503/504 only.
+    let c = builder(&server).build().unwrap();
+    let errors = [
+        (429, c.regions().await.err().unwrap()),
+        (405, c.limits().await.err().unwrap()),
+        (418, c.usage(7).await.err().unwrap()),
+    ];
+    for (status, e) in errors {
+        assert!(matches!(e, Error::Api { .. }), "{status}: {e:?}");
+        assert_eq!(e.status(), Some(status));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(3)));
+        assert_eq!(e.headers().unwrap().get("retry-after").unwrap(), "3");
+        assert_eq!(e.body().unwrap().body, r#"{"detail":"slow down"}"#);
+        assert!(e.to_string().contains("slow down"), "{e}");
+    }
+    assert_eq!(
+        wire(&server).await,
+        ["GET /regions", "GET /limits", "GET /usage?days=7"],
+        "one request each"
+    );
+    // A 5xx stays a server error.
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes/sbx-1/grants"))
+        .respond_with(ResponseTemplate::new(507))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let e = c.sandboxes().grants("sbx-1").await.unwrap_err();
+    assert!(matches!(e, Error::Server { .. }), "{e:?}");
+
+    // The keyless exchange: a 429 is the general error with its Retry-After, a 503 a
+    // server error; neither is repeated.
+    for (status, general) in [(429, true), (503, false)] {
+        let ex = Keyless::new();
+        ex.state().status = status;
+        let server = ex.serve().await;
+        let e = ex
+            .client(&server, "tok-1")
+            .sandboxes()
+            .get("sbx-1")
+            .await
+            .unwrap_err();
+        assert_eq!(matches!(e, Error::Api { .. }), general, "{e:?}");
+        assert_eq!(matches!(e, Error::Server { .. }), !general, "{e:?}");
+        assert_eq!(e.status(), Some(status));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(5)));
+        assert_eq!(ex.exchanges().len(), 1);
+    }
+}
+
+/// A key that does not have the `gsk-` form: only the client knows it is one.
+const OWN_KEY: &str = "customkey-0123456789";
+/// Somebody else's key, echoed by the server.
+const OTHER_KEY: &str = "gsk-other.KEY-9";
+
+/// A server that echoes credentials in every answer: the request's own key and another
+/// `gsk-…` key, nested in the JSON detail, in a plain-text body and in response headers.
+struct Echo;
+
+impl Respond for Echo {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let key = header_of(req, "x-api-key").unwrap_or_default();
+        let path = req.url.path();
+        let with_headers = |r: ResponseTemplate| {
+            r.insert_header("X-Echo", format!("for {key} and {OTHER_KEY}").as_str())
+                .insert_header("X-Request-Id", format!("req-{key}").as_str())
+        };
+        if path.ends_with("/limits") {
+            return with_headers(ResponseTemplate::new(500)).set_body_raw(
+                format!("upstream said: key {key} / {OTHER_KEY} refused"),
+                "text/plain",
+            );
+        }
+        if path.ends_with("/usage") {
+            // A 200 the SDK cannot parse: the parser's message quotes the value.
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"days": format!("{key} {OTHER_KEY}")}));
+        }
+        if path.ends_with("/templates/tpl-1") {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "id": "tpl-1", "status": "error", "buildError": format!("pull failed for {key}")}));
+        }
+        if path.ends_with("/sbx-2/sse/exec") {
+            return sse(&format!(
+                "event: error\ndata: {{\"error\":\"boom {key}\",\"stage\":\"spawn {OTHER_KEY}\"}}\n\n"
+            ));
+        }
+        let status = if path.ends_with("/regions") {
+            409
+        } else if path.ends_with("/sse/exec") {
+            403
+        } else {
+            404
+        };
+        with_headers(ResponseTemplate::new(status)).set_body_json(json!({
+            "detail": {
+                "code": "sb_box_spec_limit",
+                "message": format!("key {key} rejected"),
+                "plan": format!("plan of {OTHER_KEY}"),
+                "limit": {"by": [OTHER_KEY, {"deep": format!("x {key} y")}]},
+                "gsk-as-a-field": 1
+            },
+            "recovery": [format!("ask {key}")],
+        }))
+    }
+}
+
+/// Nothing an error exposes holds one of `secrets`; returns everything it exposes, joined.
+fn assert_clean(e: &Error, secrets: &[&str]) -> String {
+    let mut shown = vec![e.to_string(), format!("{e:?}"), format!("{e:#?}")];
+    if let Some(body) = e.body() {
+        shown.push(body.message.clone());
+        shown.push(body.code.clone().unwrap_or_default());
+        shown.push(body.request_id.clone().unwrap_or_default());
+        shown.push(body.detail.to_string());
+        shown.push(body.body.clone());
+        shown.push(body.to_string());
+        shown.push(format!("{body:?}"));
+        for value in body.headers.values() {
+            shown.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+        }
+    }
+    for (i, text) in shown.iter().enumerate() {
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "exposure {i} holds {secret}: {text}"
+            );
+        }
+    }
+    shown.join("\n")
+}
+
+#[tokio::test]
+async fn redaction_covers_everything_an_error_exposes() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(Echo)
+        .mount(&server)
+        .await;
+    let secrets = [OWN_KEY, OTHER_KEY];
+    let c = Client::builder()
+        .api_key(OWN_KEY)
+        .base_url(format!("{}/v1", server.uri()))
+        .retries(0)
+        .build()
+        .unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let o = ExecOptions::default();
+    let tmp = Scratch::new("redaction");
+
+    // A plain call, JSON body: the message, the code, the detail at every depth, the raw
+    // body, the header values and both debug forms.
+    let e = c.regions().await.unwrap_err();
+    assert!(matches!(e, Error::Limit { .. }), "{e:?}");
+    assert_clean(&e, &secrets);
+    let body = e.body().unwrap();
+    assert_eq!(body.message, "key [redacted] rejected");
+    assert_eq!(body.detail["detail"]["limit"]["by"][0], "gsk-REDACTED");
+    assert_eq!(
+        body.detail["detail"]["limit"]["by"][1]["deep"],
+        "x [redacted] y"
+    );
+    assert_eq!(body.detail["recovery"][0], "ask [redacted]");
+    // Keys of the detail are left alone; nothing but the credentials is touched.
+    assert_eq!(body.detail["detail"]["gsk-as-a-field"], 1);
+    assert_eq!(body.detail["detail"]["code"], "sb_box_spec_limit");
+    assert_eq!(
+        body.headers.get("x-echo").unwrap(),
+        "for [redacted] and gsk-REDACTED"
+    );
+    assert_eq!(body.request_id.as_deref(), Some("req-[redacted]"));
+    assert!(body.body.contains(r#""message":"key [redacted] rejected""#));
+    match &e {
+        Error::Limit { info, .. } => {
+            assert_eq!(info.plan.as_deref(), Some("plan of gsk-REDACTED"));
+            assert_eq!(info.limit.as_ref().unwrap()["by"][0], "gsk-REDACTED");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A plain-text body.
+    let e = c.limits().await.unwrap_err();
+    assert_clean(&e, &secrets);
+    let body = e.body().unwrap();
+    assert_eq!(
+        body.body,
+        "upstream said: key [redacted] / gsk-REDACTED refused"
+    );
+    assert_eq!(body.detail["raw"], body.body.as_str());
+    assert_eq!(body.message, body.body);
+
+    // An event stream that is refused, one that reports a failure, a command's stream.
+    let e = sb.exec_stream("x", &o).await.err().unwrap();
+    assert!(matches!(e, Error::Forbidden { .. }), "{e:?}");
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+    let e = sb.exec_with("x", &o, |_| {}, |_| {}).await.unwrap_err();
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+    let other = c.sandboxes().attach("sbx-2").unwrap();
+    let e = other.exec_with("x", &o, |_| {}, |_| {}).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::Command { message, stage }
+            if message == "boom [redacted]" && stage.as_deref() == Some("spawn gsk-REDACTED")),
+        "{e:?}"
+    );
+    assert_clean(&e, &secrets);
+    let cmd = sb.commands().attach("bg1", None).unwrap();
+    let e = cmd.connect().await.err().unwrap();
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+
+    // A file stream, a read, a download.
+    let e = sb.files().read_stream("/f", None).await.err().unwrap();
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+    let e = sb.files().read("/f", None).await.unwrap_err();
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+    let e = sb.files().download("/f", tmp.path("f"), None).await;
+    assert!(assert_clean(&e.unwrap_err(), &secrets).contains("gsk-REDACTED"));
+
+    // Errors the SDK words itself from an answer: one it cannot parse, a failed build.
+    let e = c.usage(7).await.unwrap_err();
+    assert!(matches!(e, Error::Transport(_)), "{e:?}");
+    assert!(assert_clean(&e, &secrets).contains("gsk-REDACTED"));
+    let e = c
+        .templates()
+        .wait_ready("tpl-1", None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::TemplateBuild { build_error, .. }
+            if build_error == "pull failed for [redacted]"),
+        "{e:?}"
+    );
+    assert_clean(&e, &secrets);
+}
+
+#[tokio::test]
+async fn an_answer_without_a_credential_is_carried_byte_for_byte() {
+    let server = v4_server().await;
+    // Odd spacing, an escape, non-ASCII text, a number with a trailing zero.
+    let text = "{\"detail\":  {\"message\": \"na\\u00efve \u{2014} gsk is not a key\",\n \"n\": 1.50, \"tags\": [\"a\", \"gsk\"]}}";
+    let raw = reqwest::header::HeaderValue::from_bytes(b"\xff\xfe gsk-raw.BYTES").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/v1/regions"))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .insert_header("X-Note", "nothing secret; gsk only")
+                .insert_header("X-Raw", raw.clone())
+                .set_body_raw(text, "application/json"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let c = builder(&server).build().unwrap();
+    let e = c.regions().await.unwrap_err();
+    let body = e.body().unwrap();
+    assert_eq!(body.body, text);
+    assert_eq!(body.detail, serde_json::from_str::<Value>(text).unwrap());
+    assert_eq!(body.message, "na\u{ef}ve \u{2014} gsk is not a key");
+    assert_eq!(
+        body.headers.get("x-note").unwrap(),
+        "nothing secret; gsk only"
+    );
+    // A header value that is not text is left alone, bytes and all.
+    assert_eq!(body.headers.get("x-raw").unwrap(), &raw);
+    // A short key that is not of the `gsk-` form is not searched for: "k" stays "k".
+    let short = Client::builder()
+        .api_key("k")
+        .base_url(format!("{}/v1", server.uri()))
+        .build()
+        .unwrap();
+    assert_eq!(
+        short.regions().await.unwrap_err().body().unwrap().body,
+        text
+    );
+}
+
+#[tokio::test]
+async fn keyless_exchange_errors_are_redacted_token_included() {
+    const TOKEN: &str = "eyJ.oidc-token.sig";
+    struct Refuse;
+    impl Respond for Refuse {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let auth = header_of(req, "authorization").unwrap_or_default();
+            let token = auth.strip_prefix("Bearer ").unwrap_or_default();
+            ResponseTemplate::new(401)
+                .insert_header("X-Echo", format!("token {token}; key {OTHER_KEY}").as_str())
+                .set_body_json(json!({
+                    "detail": format!("token {token} refused"),
+                    "seen": {"tokens": [token], "key": OTHER_KEY}}))
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(Refuse)
+        .mount(&server)
+        .await;
+    let secrets = [TOKEN, OTHER_KEY];
+    let base = keyless_base(&server);
+    let client = Client::builder()
+        .oidc_token(TOKEN)
+        .base_url(base.clone())
+        .build()
+        .unwrap();
+    for e in [
+        client.regions().await.unwrap_err(),
+        sbbox::exchange_oidc_token(TOKEN, Some(&base))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(e, Error::Authentication { .. }), "{e:?}");
+        assert_clean(&e, &secrets);
+        let body = e.body().unwrap();
+        assert_eq!(body.detail["detail"], "token [redacted] refused");
+        assert_eq!(body.detail["seen"]["tokens"][0], "[redacted]");
+        assert_eq!(body.detail["seen"]["key"], "gsk-REDACTED");
+        assert_eq!(
+            body.headers.get("x-echo").unwrap(),
+            "token [redacted]; key gsk-REDACTED"
+        );
+        assert!(
+            body.body.contains("token [redacted] refused") && body.message.contains("[redacted]")
+        );
+    }
+}
+
+#[cfg(feature = "ws")]
+#[tokio::test]
+async fn a_refused_websocket_handshake_is_redacted() {
+    let addr = raw_server(
+        |head| {
+            let key = head
+                .lines()
+                .find_map(|l| l.strip_prefix("x-api-key:"))
+                .map(str::trim)
+                .unwrap_or_default();
+            let body = format!(r#"{{"detail":{{"message":"key {key} refused","also":["gsk-ws.OTHER"]}}}}"#);
+            format!(
+                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\nx-echo: for {key}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        },
+        Duration::ZERO,
+    )
+    .await;
+    let c = Client::builder()
+        .api_key(OWN_KEY)
+        .base_url(format!("http://{addr}/v1"))
+        .build()
+        .unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let e = sb
+        .pty()
+        .connect_ws(&PtyOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, Error::Forbidden { .. }), "{e:?}");
+    assert_clean(&e, &[OWN_KEY, "gsk-ws.OTHER"]);
+    let body = e.body().unwrap();
+    assert_eq!(body.message, "key [redacted] refused");
+    assert_eq!(body.detail["detail"]["also"][0], "gsk-REDACTED");
+    assert_eq!(body.headers.get("x-echo").unwrap(), "for [redacted]");
+    assert_eq!(
+        body.body,
+        r#"{"detail":{"message":"key [redacted] refused","also":["gsk-REDACTED"]}}"#
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_is_an_error_not_a_result() {
+    let server = v4_server().await;
+    let moved = |status: u16, to: &str| {
+        ResponseTemplate::new(status)
+            .insert_header("Location", format!("{}{to}", server.uri()).as_str())
+            .set_body_string("moved")
+    };
+    // Each target would answer 200 if the redirect were followed.
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes/sbx-1"))
+        .respond_with(moved(302, "/v1/regions"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/sandboxes/sbx-1/exec"))
+        .respond_with(moved(307, "/v1/sandboxes/sbx-1/run-code"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/sandboxes/sbx-1/sse/exec"))
+        .respond_with(moved(308, "/v1/sandboxes/sbx-1/exec"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes/sbx-1/files/stream"))
+        .and(query_param("path", "/moved"))
+        .respond_with(moved(301, "/v1/sandboxes/sbx-1/files/stream?path=/big"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/sandboxes/sbx-1/resume"))
+        .respond_with(moved(303, "/v1/sandboxes/sbx-1"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let tmp = Scratch::new("redirect");
+    let o = ExecOptions::default();
+    // The default client (which retries idempotent calls) and one the caller supplies with
+    // "follow nothing" behave alike.
+    let own = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for c in [
+        builder(&server).build().unwrap(),
+        builder(&server).http_client(own).build().unwrap(),
+    ] {
+        let before = wire(&server).await.len();
+        let mut sb = c.sandboxes().attach("sbx-1").unwrap();
+        let dest = tmp.path("moved.bin");
+        let errors = [
+            (302, "/v1/regions", sb.refresh().await.err()),
+            (302, "/v1/regions", c.sandboxes().get("sbx-1").await.err()),
+            (
+                307,
+                "/v1/sandboxes/sbx-1/run-code",
+                sb.exec("x", &o).await.err(),
+            ),
+            (
+                308,
+                "/v1/sandboxes/sbx-1/exec",
+                sb.exec_stream("x", &o).await.err(),
+            ),
+            (
+                301,
+                "/v1/sandboxes/sbx-1/files/stream?path=/big",
+                sb.files().read("/moved", None).await.err(),
+            ),
+            (
+                301,
+                "/v1/sandboxes/sbx-1/files/stream?path=/big",
+                sb.files().download("/moved", &dest, None).await.err(),
+            ),
+            (303, "/v1/sandboxes/sbx-1", sb.resume(None).await.err()),
+        ];
+        for (status, to, e) in errors {
+            let e = e.unwrap_or_else(|| panic!("{status} was taken for a result"));
+            assert!(matches!(e, Error::Api { .. }), "{status}: {e:?}");
+            assert_eq!(e.status(), Some(status));
+            let location = e.headers().unwrap().get("location").unwrap();
+            assert_eq!(location, format!("{}{to}", server.uri()).as_str());
+            assert_eq!(e.body().unwrap().body, "moved");
+        }
+        assert!(!dest.exists());
+        // One request per call: a redirect is neither followed nor retried.
+        assert_eq!(
+            wire(&server).await[before..],
+            [
+                format!("GET {SB}"),
+                format!("GET {SB}"),
+                format!("POST {SB}/exec"),
+                format!("POST {SB}/sse/exec"),
+                format!("GET {SB}/files/stream?path=%2Fmoved"),
+                format!("GET {SB}/files/stream?path=%2Fmoved"),
+                format!("POST {SB}/resume"),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_exist_is_not_found_and_from_seq_zero_is_a_position() {
+    let server = v4_server().await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+
+    // A missing stream is not an empty stream …
+    let gone = sb.commands().attach("gone", None).unwrap();
+    let e = gone.connect().await.err().unwrap();
+    assert!(matches!(e, Error::NotFound { .. }), "{e:?}");
+    assert!(gone.connect_from(3).await.err().unwrap().is_not_found());
+    assert!(gone.connect_with_seq(0).await.err().unwrap().is_not_found());
+    // … but result() goes on to wait, which reports the exit status.
+    let r = gone.result(|_| {}, |_| {}).await.unwrap();
+    assert_eq!((r.exit_code, r.stdout.as_str()), (0, ""));
+
+    // Only an absent position sends none.
+    let before = wire(&server).await.len();
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    drop(cmd.connect().await.unwrap());
+    drop(cmd.connect_from(0).await.unwrap());
+    drop(cmd.connect_from(5).await.unwrap());
+    drop(cmd.connect_with_seq(0).await.unwrap());
+    drop(cmd.connect_with_seq(7).await.unwrap());
+    drop(cmd.connect_with_seq(None).await.unwrap());
+    assert_eq!(
+        wire(&server).await[before..],
+        [
+            format!("GET {SB}/commands/bg1/connect"),
+            format!("GET {SB}/commands/bg1/connect?from_seq=0"),
+            format!("GET {SB}/commands/bg1/connect?from_seq=5"),
+            format!("GET {SB}/commands/bg1/connect?from_seq=0"),
+            format!("GET {SB}/commands/bg1/connect?from_seq=7"),
+            format!("GET {SB}/commands/bg1/connect"),
+        ]
+    );
+}
+
+fn names(dir: &Scratch) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_failed_download_leaves_nothing_behind() {
+    let server = v4_server().await;
+    let tmp = Scratch::new("download-fix");
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let dest = tmp.path("out.bin");
+
+    // Refused by the sandbox: no empty file, no temporary file.
+    let e = sb.files().download("/missing", &dest, None).await;
+    assert!(e.unwrap_err().is_not_found());
+    assert!(names(&tmp).is_empty(), "{:?}", names(&tmp));
+
+    // The connection breaks after 10 of 100 bytes.
+    let addr = raw_server(ten_of_a_hundred, Duration::ZERO).await;
+    let cut = Client::builder()
+        .api_key(KEY)
+        .base_url(format!("http://{addr}/v1"))
+        .retries(0)
+        .build()
+        .unwrap();
+    let broken = cut.sandboxes().attach("sbx-1").unwrap();
+    let e = broken.files().download("/big", &dest, None).await;
+    assert!(matches!(e, Err(Error::Transport(_))), "{e:?}");
+    assert!(names(&tmp).is_empty(), "no partial file: {:?}", names(&tmp));
+
+    // A file that was already there keeps its content.
+    std::fs::write(&dest, b"previous").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let e = broken.files().download("/big", &dest, None).await;
+    assert!(matches!(e, Err(Error::Transport(_))), "{e:?}");
+    let e = sb.files().download("/missing", &dest, None).await;
+    assert!(e.unwrap_err().is_not_found());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+    assert_eq!(names(&tmp), ["out.bin"]);
+
+    // A download that completes replaces it, and leaves only the file.
+    assert_eq!(sb.files().download("/big", &dest, None).await.unwrap(), 100);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789".repeat(10));
+    assert_eq!(names(&tmp), ["out.bin"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640, "a replaced file keeps its permissions");
+        // A symbolic link is written through, not replaced.
+        let link = tmp.path("link.bin");
+        std::os::unix::fs::symlink(&dest, &link).unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        assert_eq!(sb.files().download("/big", &link, None).await.unwrap(), 100);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap().len(), 100);
+        assert_eq!(names(&tmp), ["link.bin", "out.bin"]);
+    }
+    // A call that is dropped half-way (the body stalls after 10 bytes) leaves nothing either.
+    let addr = raw_server(ten_of_a_hundred, Duration::from_secs(3)).await;
+    let stalled = Client::builder()
+        .api_key(KEY)
+        .base_url(format!("http://{addr}/v1"))
+        .retries(0)
+        .build()
+        .unwrap();
+    let sb = stalled.sandboxes().attach("sbx-1").unwrap();
+    let other = Scratch::new("download-drop");
+    let files = sb.files();
+    let fut = files.download("/big", other.path("x.bin"), None);
+    assert!(tokio::time::timeout(Duration::from_millis(400), fut)
+        .await
+        .is_err());
+    assert!(names(&other).is_empty(), "{:?}", names(&other));
+}
+
+// ---------- blocking ----------
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_v04_surface() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(v4_server());
+    rt.block_on(always_busy(&server));
+    let tmp = Scratch::new("blocking-v04");
+    let c = sbbox::blocking::Client::build(builder(&server)).unwrap();
+    let o = ExecOptions::default();
+    let seen = |rt: &tokio::runtime::Runtime| rt.block_on(wire(&server));
+    let body = |rt: &tokio::runtime::Runtime| rt.block_on(last_body(&server));
+
+    // A handle by id: no request, and none to fetch the record when it is used.
+    let sb = c.attach_sandbox("sbx-1").unwrap();
+    assert!(matches!(c.attach_sandbox(""), Err(Error::Config(_))));
+    assert_eq!((sb.id(), sb.state()), ("sbx-1", ""));
+    assert!(seen(&rt).is_empty());
+    assert_eq!(sb.exec("x", &o).unwrap().stdout, "hi\n");
+    assert_eq!(seen(&rt), [format!("POST {SB}/exec")]);
+
+    // Pass-through and lifetimes.
+    let extra = sb
+        .clone()
+        .with_extra_body(json!({"x": 1, "timeout": 5}))
+        .with_extra_query([("q", 1)]);
+    extra.exec("x", &o).unwrap();
+    assert_eq!(
+        body(&rt).1,
+        json!({"command": ["/bin/sh", "-c", "x"], "timeout": 5, "x": 1})
+    );
+    assert_eq!(seen(&rt).last().unwrap(), &format!("POST {SB}/exec?q=1"));
+    sb.clone().with_lifetime(1.5).set_timeout(0).unwrap();
+    assert_eq!(body(&rt).0, r#"{"timeout":1.5}"#);
+    sb.set_timeout(300).unwrap();
+    assert_eq!(body(&rt).0, r#"{"timeout":300}"#);
+    let mut resumed = sb.clone().with_lifetime(300.0);
+    assert_eq!(resumed.resume(None).unwrap().state, "running");
+    assert_eq!(body(&rt).0, r#"{"timeout":300.0}"#);
+    c.clone()
+        .with_extra_body(json!({"x": 1}))
+        .with_lifetime(2.5)
+        .create_sandbox(&CreateSandboxRequest::base())
+        .unwrap();
+    assert_eq!(
+        body(&rt).1,
+        json!({"templateName": "base", "timeout": 2.5, "x": 1})
+    );
+
+    // No wait on a busy answer: one request, the 503 with its headers.
+    let before = seen(&rt).len();
+    let mut busy = sb.clone().with_wait_on_busy(false);
+    assert_busy(busy.reset().unwrap_err());
+    assert_busy(busy.migrate(&MigrateTarget::id("t")).unwrap_err());
+    let by_id = c.clone().with_wait_on_busy(false);
+    assert_busy(
+        by_id
+            .migrate_sandbox("sbx-1", &MigrateTarget::id("t"))
+            .unwrap_err(),
+    );
+    assert_eq!(seen(&rt).len(), before + 3);
+
+    // List envelopes.
+    let page = c.list_sandboxes_page(&[]).unwrap();
+    assert!(page.has_more && page.items.len() == 1 && page.raw["nextCursor"] == "c1");
+    assert_eq!(c.list_sandboxes(&[]).unwrap().len(), 1);
+    let page = c.list_templates_page().unwrap();
+    assert!(!page.has_more && page.items[0].id == "tpl-1");
+    let page = sb.metrics_page(None, None).unwrap();
+    assert_eq!(page.raw, json!([{"timestampUnix": 1, "cpuUsedPct": 2.5}]));
+    c.clone()
+        .with_extra_query([("state", "frozen")])
+        .list_sandboxes(&["running"])
+        .unwrap();
+    assert_eq!(seen(&rt).last().unwrap(), "GET /sandboxes?state=frozen");
+
+    // Errors carry the answer; a failed download leaves no file.
+    let e = sb.download_file("/missing", tmp.path("f")).unwrap_err();
+    let answer = e.body().unwrap();
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (404, r#"{"detail":"file not found"}"#)
+    );
+    assert!(answer.headers.contains_key("Content-Type"));
+    assert!(names(&tmp).is_empty());
+
+    // The per-call budget reaches exec, freeze, grow_disk and the template build.
+    let slow = rt.block_on(v4_server_with(Some(Duration::from_millis(300))));
+    let short = Duration::from_millis(60);
+    let c = sbbox::blocking::Client::build(builder(&slow).retries(0))
+        .unwrap()
+        .with_request_timeout(short);
+    let mut sb = c.attach_sandbox("sbx-1").unwrap();
+    let build = TemplateBuildRequest {
+        image: Some("ubuntu:24.04".into()),
+        ..Default::default()
+    };
+    assert!(sb.exec("x", &o).unwrap_err().is_transport());
+    assert!(sb.freeze(true).unwrap_err().is_transport());
+    assert!(sb.grow_disk(40, None).unwrap_err().is_transport());
+    assert!(c
+        .grow_sandbox_disk("sbx-1", 40, None)
+        .unwrap_err()
+        .is_transport());
+    assert!(c.build_template(&build).unwrap_err().is_transport());
+    let mut patient = sb.clone().with_request_timeout(Duration::from_secs(5));
+    assert_eq!(patient.freeze(true).unwrap().state, "frozen");
+}

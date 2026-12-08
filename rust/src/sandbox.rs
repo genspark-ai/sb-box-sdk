@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,10 +13,13 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::sandboxes::Sandboxes;
 use crate::sse::{events, SseEvent};
-use crate::transport::{Call, Prepared, Retry, Transport, NO_DEADLINE};
+use crate::transport::{
+    call_options, Call, CallOpts, Prepared, Retry, Transport, BOOT_TIMEOUT, NO_DEADLINE,
+};
 use crate::types::{
     CodeResult, CommandResult, DiskApply, ExecEvent, ExecOptions, FileEntry, MetricPoint,
-    MigrateTarget, Migration, ProcessInfo, PtyOptions, ResourceUpdate, RunCodeOptions, SandboxInfo,
+    MigrateTarget, Migration, Page, ProcessInfo, PtyOptions, ResourceUpdate, RunCodeOptions,
+    SandboxInfo,
 };
 
 /// Boxed event stream returned by streaming calls.
@@ -32,13 +35,14 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Files written at once by [`Files::write_many`] unless told otherwise.
 const WRITE_MANY_CONCURRENCY: usize = 4;
 
-/// A handle to one sandbox. Obtained from `client.sandboxes().create/get`.
+/// A handle to one sandbox. Obtained from `client.sandboxes().create/get`, or from
+/// `client.sandboxes().attach(id)` without a request.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     t: Arc<Transport>,
     info: SandboxInfo,
-    /// Request timeout of the boot calls, when overridden.
-    boot: Option<Duration>,
+    /// What the `with_*` methods set.
+    o: CallOpts,
 }
 
 /// Argument accepted by [`Sandbox::exec`]: a `&str` runs via `/bin/sh -c`, a slice is argv.
@@ -137,6 +141,7 @@ fn event_stream(prepared: Prepared, unknown: bool) -> EventStream {
 }
 
 /// The error an `error` event of a streamed command stands for.
+/// (`message` and `stage` are already redacted.)
 fn stream_failure(message: String, stage: Option<String>) -> Error {
     if stage.as_deref() == Some("timeout") {
         let body = json!({ "error": message, "stage": "timeout" }).to_string();
@@ -149,24 +154,30 @@ fn stream_failure(message: String, stage: Option<String>) -> Error {
 }
 
 impl Sandbox {
-    pub(crate) fn new(t: Arc<Transport>, info: SandboxInfo, boot: Option<Duration>) -> Self {
-        Self { t, info, boot }
+    pub(crate) fn new(t: Arc<Transport>, info: SandboxInfo, o: CallOpts) -> Self {
+        Self { t, info, o }
     }
 
     fn svc(&self) -> Sandboxes {
         Sandboxes {
             t: self.t.clone(),
-            boot: self.boot,
+            o: self.o.clone(),
         }
     }
 
-    /// The same handle with `timeout` as the request timeout of the calls that boot the
-    /// sandbox — `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate` — instead of the
-    /// default 120 s.
-    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.boot = Some(timeout);
-        self
+    /// This handle without per-call options: what a command or PTY handle keeps (their
+    /// control calls take none).
+    fn plain(&self) -> Sandbox {
+        Sandbox {
+            t: self.t.clone(),
+            info: self.info.clone(),
+            o: CallOpts::default(),
+        }
     }
+
+    call_options!(common);
+    call_options!(lifecycle);
+
     fn p(&self, suffix: &str) -> String {
         format!("sandboxes/{}/{suffix}", self.info.id)
     }
@@ -177,7 +188,8 @@ impl Sandbox {
     pub fn id(&self) -> &str {
         &self.info.id
     }
-    /// Last known state (call [`Sandbox::refresh`] to update).
+    /// Last known state (call [`Sandbox::refresh`] to update); `""` on a handle made by
+    /// `attach` whose record has not been fetched.
     pub fn state(&self) -> &str {
         &self.info.state
     }
@@ -185,7 +197,8 @@ impl Sandbox {
     pub fn info(&self) -> &SandboxInfo {
         &self.info
     }
-    /// Public URL for `port`.
+    /// Public URL for `port`; `None` while the record is not known (a handle made by
+    /// `attach`, before [`Sandbox::refresh`]).
     pub fn port_url(&self, port: u16) -> Option<String> {
         self.info.port_url(port)
     }
@@ -237,6 +250,14 @@ impl Sandbox {
     pub async fn metrics(&self, start: Option<i64>, end: Option<i64>) -> Result<Vec<MetricPoint>> {
         self.svc().metrics(&self.info.id, start, end).await
     }
+    /// [`metrics`](Self::metrics) with the decoded answer as received in [`Page::raw`].
+    pub async fn metrics_page(
+        &self,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> Result<Page<MetricPoint>> {
+        self.svc().metrics_page(&self.info.id, start, end).await
+    }
     /// Grow the disk to `disk_size_gb` GB (see [`Sandboxes::grow_disk`]). The handle takes the
     /// record from the answer.
     pub async fn grow_disk(
@@ -275,13 +296,13 @@ impl Sandbox {
         cmd: impl Into<Command<'a>>,
         opts: &ExecOptions,
     ) -> Result<CommandResult> {
-        let body = exec_body(&cmd.into(), opts, true);
-        let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
+        let body = self.o.body(&exec_body(&cmd.into(), opts, true))?;
+        let timeout = self.command_budget(opts.timeout);
         self.t
-            .json_with(
+            .send(
                 reqwest::Method::POST,
-                &self.p("exec"),
-                Some(&body),
+                &self.o.path(&self.p("exec")),
+                Some(body),
                 Call::long(Retry::Never, timeout).result_unknown(),
             )
             .await
@@ -294,15 +315,14 @@ impl Sandbox {
         cmd: impl Into<Command<'a>>,
         opts: &ExecOptions,
     ) -> Result<EventStream> {
-        let body =
-            serde_json::to_vec(&exec_body(&cmd.into(), opts, true)).map_err(Error::transport)?;
-        let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
+        let body = self.o.body(&exec_body(&cmd.into(), opts, true))?;
+        let timeout = self.command_budget(opts.timeout);
         let prepared = self
             .t
             .execute(
                 Call::long(Retry::Never, timeout).result_unknown(),
                 reqwest::Method::POST,
-                &self.p("sse/exec"),
+                &self.o.path(&self.p("sse/exec")),
                 |rb| {
                     rb.header(reqwest::header::CONTENT_TYPE, "application/json")
                         .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -348,7 +368,16 @@ impl Sandbox {
                         extra: Default::default(),
                     })
                 }
-                ExecEvent::Error { message, stage } => return Err(stream_failure(message, stage)),
+                ExecEvent::Error { message, stage } => {
+                    // The event is the server's text: nothing of a credential goes into
+                    // the error made from it.
+                    let message = self.t.scrub(&message).await;
+                    let stage = match stage {
+                        Some(s) => Some(self.t.scrub(&s).await),
+                        None => None,
+                    };
+                    return Err(stream_failure(message, stage));
+                }
                 _ => {}
             }
         }
@@ -374,12 +403,12 @@ impl Sandbox {
         if let Some(i) = &opts.images {
             b["images"] = json!(i);
         }
-        let timeout = Duration::from_secs(opts.timeout.unwrap_or(60) + 30);
+        let timeout = self.command_budget(opts.timeout);
         self.t
-            .json_with(
+            .send(
                 reqwest::Method::POST,
-                &self.p("run-code"),
-                Some(&b),
+                &self.o.path(&self.p("run-code")),
+                Some(self.o.body(&b)?),
                 Call::long(Retry::Never, timeout).result_unknown(),
             )
             .await
@@ -398,6 +427,14 @@ impl Sandbox {
         Pty { sb: self }
     }
 
+    /// The request budget of `exec` / `exec_stream` / `run_code`: the per-call one, else
+    /// the command's timeout + 30 s.
+    fn command_budget(&self, command_timeout: Option<u64>) -> Duration {
+        self.o
+            .timeout(Duration::from_secs(command_timeout.unwrap_or(60) + 30))
+    }
+
+    /// A control call on a running process: no per-call options.
     async fn ok_post<T: serde::de::DeserializeOwned>(
         &self,
         suffix: &str,
@@ -406,6 +443,32 @@ impl Sandbox {
         self.t
             .post(&self.p(suffix), body, Retry::Never, self.t.timeout)
             .await
+    }
+
+    /// `commands/start` / `pty`: a short call that takes the per-call options (120 s
+    /// unless a per-call budget says otherwise).
+    async fn start_post(&self, suffix: &str, body: &Value) -> Result<ProcessInfo> {
+        self.t
+            .send(
+                reqwest::Method::POST,
+                &self.o.path(&self.p(suffix)),
+                Some(self.o.body(body)?),
+                Call::short(Retry::Never, self.o.timeout(BOOT_TIMEOUT)),
+            )
+            .await
+    }
+
+    /// The handle of a process known by its exec id alone.
+    fn process(&self, exec_id: &str, pid: Option<i64>, what: &str) -> Result<ProcessInfo> {
+        if exec_id.trim().is_empty() {
+            return Err(Error::Config(format!("{what} needs an exec id")));
+        }
+        Ok(ProcessInfo {
+            exec_id: exec_id.to_owned(),
+            pid,
+            sandbox_id: Some(self.info.id.clone()),
+            extra: Default::default(),
+        })
     }
 
     /// Open an SSE stream that lasts as long as the server keeps it (long pool).
@@ -438,11 +501,25 @@ impl Commands<'_> {
         opts: &ExecOptions,
     ) -> Result<BackgroundCommand> {
         let body = exec_body(&cmd.into(), opts, false);
-        let info: ProcessInfo = self.sb.ok_post("commands/start", &body).await?;
+        let info = self.sb.start_post("commands/start", &body).await?;
         Ok(BackgroundCommand {
-            sb: self.sb.clone(),
+            sb: self.sb.plain(),
             info,
             seen: Arc::default(),
+            found: Arc::default(),
+        })
+    }
+    /// A handle to a command that is already running, from its exec id — no request. The
+    /// same [`BackgroundCommand`] that [`start`](Self::start) returns: `input`, `close`,
+    /// `wait`, `connect*` and `result` go by the exec id alone. `pid` is what `kill` goes by;
+    /// with `None`, the first [`BackgroundCommand::kill`] looks it up. The output the handle
+    /// has seen starts empty. An empty exec id is [`Error::Config`].
+    pub fn attach(&self, exec_id: &str, pid: Option<i64>) -> Result<BackgroundCommand> {
+        Ok(BackgroundCommand {
+            info: self.sb.process(exec_id, pid, "commands().attach")?,
+            sb: self.sb.plain(),
+            seen: Arc::default(),
+            found: Arc::default(),
         })
     }
     /// `GET commands`.
@@ -483,14 +560,18 @@ pub struct BackgroundCommand {
     sb: Sandbox,
     info: ProcessInfo,
     seen: Arc<Mutex<Seen>>,
+    /// The pid `kill` looked up, when the handle was made without one.
+    found: Arc<OnceLock<i64>>,
 }
 
 impl BackgroundCommand {
     pub fn exec_id(&self) -> &str {
         &self.info.exec_id
     }
+    /// The process id, when known: given by `start` / `attach`, or looked up by
+    /// [`kill`](Self::kill).
     pub fn pid(&self) -> Option<i64> {
-        self.info.pid
+        self.info.pid.or_else(|| self.found.get().copied())
     }
     /// Write to stdin. Returns bytes written.
     pub async fn input(&self, data: &str) -> Result<u64> {
@@ -568,12 +649,30 @@ impl BackgroundCommand {
             .await?;
         Ok(v.get("exitCode").and_then(Value::as_i64).unwrap_or(-1) as i32)
     }
-    /// Kill by pid (`signal` default 9).
+    /// Kill by pid (`signal` default 9). A handle that does not know its pid reads
+    /// `GET …/commands` once, takes the pid of the row with this exec id and remembers it;
+    /// when no row matches, the command is not running: [`Error::NotFound`], and no kill is
+    /// sent.
     pub async fn kill(&self, signal: Option<i32>) -> Result<()> {
-        match self.info.pid {
-            Some(pid) => self.sb.commands().kill(pid, signal).await,
-            None => Err(Error::Config("background command has no pid".into())),
-        }
+        let pid = match self.pid() {
+            Some(pid) => pid,
+            None => {
+                let rows = self.sb.commands().list().await?;
+                let pid = rows
+                    .iter()
+                    .find(|row| row.exec_id == self.info.exec_id)
+                    .and_then(|row| row.pid)
+                    .ok_or_else(|| {
+                        Error::not_found(format!(
+                            "no running command with exec id {} in sandbox {}",
+                            self.info.exec_id,
+                            self.sb.id()
+                        ))
+                    })?;
+                *self.found.get_or_init(|| pid)
+            }
+        };
+        self.sb.commands().kill(pid, signal).await
     }
     /// Attach to the command's output stream (SSE; user guide §8.3 / §15.4).
     ///
@@ -582,14 +681,18 @@ impl BackgroundCommand {
     /// [`ExecEvent::Done`] once the command has exited. Detaching never kills the command.
     /// A command the server already reaped answers either `404` (`Error::NotFound`) or an
     /// [`ExecEvent::Error`] followed by [`ExecEvent::Done`]. Use
-    /// [`connect_from`](Self::connect_from) to re-attach without replay.
+    /// [`connect_from`](Self::connect_from) to re-attach without replay. No position is
+    /// sent.
     pub async fn connect(&self) -> Result<EventStream> {
-        self.connect_from(0).await
+        Ok(Box::pin(
+            self.connect_with_seq(None).await?.map_ok(|(_, ev)| ev),
+        ))
     }
 
     /// [`connect`](Self::connect) re-attaching after `from_seq` (the last sequence id you
-    /// processed, see [`connect_with_seq`](Self::connect_with_seq)); `0` starts from the
-    /// beginning.
+    /// processed, see [`connect_with_seq`](Self::connect_with_seq)): the events after
+    /// sequence `from_seq`. `0` is a position too — from the first event — and is sent as
+    /// `from_seq=0`.
     pub async fn connect_from(&self, from_seq: u64) -> Result<EventStream> {
         Ok(Box::pin(
             self.connect_with_seq(from_seq).await?.map_ok(|(_, ev)| ev),
@@ -598,12 +701,15 @@ impl BackgroundCommand {
 
     /// Like [`connect_from`](Self::connect_from) but each item also carries the server
     /// sequence id of the chunk (`None` for `Gap` / `Done` / `Error`), which is what you hand
-    /// back as `from_seq` to resume after a dropped connection.
-    pub async fn connect_with_seq(&self, from_seq: u64) -> Result<SeqEventStream> {
-        let suffix = if from_seq > 0 {
-            format!("commands/{}/connect?from_seq={from_seq}", self.info.exec_id)
-        } else {
-            format!("commands/{}/connect", self.info.exec_id)
+    /// back as `from_seq` to resume after a dropped connection. `from_seq` is a `u64`
+    /// (sent as given, `0` included) or `None` for no position.
+    pub async fn connect_with_seq(
+        &self,
+        from_seq: impl Into<Option<u64>>,
+    ) -> Result<SeqEventStream> {
+        let suffix = match from_seq.into() {
+            Some(seq) => format!("commands/{}/connect?from_seq={seq}", self.info.exec_id),
+            None => format!("commands/{}/connect", self.info.exec_id),
         };
         let prepared = self.sb.sse_open(&suffix).await?;
         let seen = self.seen.clone();
@@ -831,8 +937,14 @@ impl Files<'_> {
         ))
     }
 
-    /// Stream `path` into the local file `dest` (created or truncated). Returns bytes
-    /// written. Nothing is created when the sandbox refuses the read (e.g. not found).
+    /// Stream `path` into the local file `dest`. Returns bytes written.
+    ///
+    /// The bytes go to a temporary file beside `dest` (`<dest>.<random>.part`) that is
+    /// renamed onto `dest` once the whole file has arrived. On any failure — the sandbox
+    /// refuses the read, the connection breaks, the disk is full — and when the call is
+    /// dropped, the temporary file is removed: no empty or partial file is left, and a
+    /// file that was already at `dest` keeps its content. A `dest` that is a symbolic link
+    /// is written through, and a replaced file keeps its permissions.
     pub async fn download(
         &self,
         path: &str,
@@ -840,8 +952,17 @@ impl Files<'_> {
         user: Option<&str>,
     ) -> Result<u64> {
         use tokio::io::AsyncWriteExt;
+        // Nothing is created when the sandbox refuses the read (e.g. not found).
         let mut chunks = self.read_stream(path, user).await?;
-        let mut file = tokio::fs::File::create(dest).await?;
+        // Through a symbolic link: the file it points at is the one replaced.
+        let dest = match tokio::fs::canonicalize(dest.as_ref()).await {
+            Ok(real) => real,
+            Err(_) => dest.as_ref().to_path_buf(),
+        };
+        let mut name = dest.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{:012x}.part", rand::random::<u64>() >> 16));
+        let part = PartFile(dest.with_file_name(name));
+        let mut file = tokio::fs::File::create(&part.0).await?;
         let mut n = 0u64;
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
@@ -849,6 +970,12 @@ impl Files<'_> {
             n += chunk.len() as u64;
         }
         file.flush().await?;
+        drop(file);
+        if let Ok(old) = tokio::fs::metadata(&dest).await {
+            tokio::fs::set_permissions(&part.0, old.permissions()).await?;
+        }
+        tokio::fs::rename(&part.0, &dest).await?;
+        part.keep();
         Ok(n)
     }
 
@@ -858,6 +985,21 @@ impl Files<'_> {
             .t
             .get(&self.sb.p(&format!("files/list?{}", q(path, user))))
             .await
+    }
+}
+
+/// The temporary file of a download: removed on drop unless the download finished.
+struct PartFile(std::path::PathBuf);
+
+impl PartFile {
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -880,10 +1022,21 @@ impl Pty<'_> {
         if let Some(e) = &opts.env {
             b["envVars"] = json!(e);
         }
-        let info: ProcessInfo = self.sb.ok_post("pty", &b).await?;
+        let info = self.sb.start_post("pty", &b).await?;
         Ok(PtySession {
-            sb: self.sb.clone(),
+            sb: self.sb.plain(),
             info,
+        })
+    }
+
+    /// A handle to a PTY that is already open, from its exec id — no request. The same
+    /// [`PtySession`] that [`open`](Self::open) returns: `input`, `resize`, `kill` and
+    /// `connect` go by the exec id alone; `pid` is only what [`PtySession::pid`] reports.
+    /// An empty exec id is [`Error::Config`].
+    pub fn attach(&self, exec_id: &str, pid: Option<i64>) -> Result<PtySession> {
+        Ok(PtySession {
+            info: self.sb.process(exec_id, pid, "pty().attach")?,
+            sb: self.sb.plain(),
         })
     }
 

@@ -7,18 +7,18 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::sandbox::Sandbox;
-use crate::transport::{Call, Retry, Transport, BOOT_TIMEOUT};
+use crate::transport::{call_options, Call, CallOpts, Retry, Transport, BOOT_TIMEOUT};
 use crate::types::{
     CreateSandboxRequest, DiskApply, Grant, GrantRequest, MetricPoint, MigrateTarget, Migration,
-    ResourceUpdate, SandboxInfo, SandboxSummary,
+    Page, ResourceUpdate, SandboxInfo, SandboxSummary,
 };
 
 /// `client.sandboxes()`.
 #[derive(Debug, Clone)]
 pub struct Sandboxes {
     pub(crate) t: Arc<Transport>,
-    /// Request timeout of the boot calls, when overridden.
-    pub(crate) boot: Option<Duration>,
+    /// What the `with_*` methods set.
+    pub(crate) o: CallOpts,
 }
 
 #[derive(serde::Deserialize)]
@@ -31,35 +31,41 @@ const LONG: Duration = BOOT_TIMEOUT;
 
 impl Sandboxes {
     pub(crate) fn new(t: Arc<Transport>) -> Self {
-        Self { t, boot: None }
+        Self {
+            t,
+            o: CallOpts::default(),
+        }
     }
 
     fn handle(&self, info: SandboxInfo) -> Sandbox {
-        Sandbox::new(self.t.clone(), info, self.boot)
+        Sandbox::new(self.t.clone(), info, self.o.inherited())
     }
 
-    /// The request timeout of a boot call.
-    fn boot_timeout(&self) -> Duration {
-        self.boot.unwrap_or(LONG)
-    }
+    call_options!(common);
+    call_options!(lifecycle);
 
-    /// The same service with `timeout` as the request timeout of the calls that boot a
-    /// sandbox — `create`, `resume`, `rollback`, `clone_sandbox`, `reset`, `migrate` — instead
-    /// of the default 120 s. Handles it returns keep the override.
+    /// A handle to the sandbox `id` without a request: the same [`Sandbox`] that
+    /// [`get`](Self::get) returns, with only its id known. The whole per-sandbox surface
+    /// works on it at once.
+    ///
+    /// The record is empty until [`Sandbox::refresh`] or a lifecycle call whose answer is the
+    /// record (`freeze`, `resume`, `rollback`, `reset`, `grow_disk`, `migrate`) fills it in:
+    /// [`Sandbox::state`] is `""`, every optional field is `None`, and
+    /// [`Sandbox::port_url`] is `None`. Nothing else fetches it. The id is not checked: an
+    /// unknown or killed sandbox shows as [`Error::NotFound`] on the first call that reaches
+    /// the API. An empty id is [`Error::Config`].
     ///
     /// ```no_run
     /// # async fn demo(client: sbbox::Client) -> sbbox::Result<()> {
-    /// use std::time::Duration;
-    /// let sb = client
-    ///     .sandboxes()
-    ///     .with_request_timeout(Duration::from_secs(300))
-    ///     .create(&sbbox::CreateSandboxRequest::base())
-    ///     .await?;
+    /// let sb = client.sandboxes().attach("sbx-123")?; // no request
+    /// let out = sb.exec("echo hi", &sbbox::ExecOptions::default()).await?;
     /// # Ok(()) }
     /// ```
-    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.boot = Some(timeout);
-        self
+    pub fn attach(&self, id: &str) -> Result<Sandbox> {
+        if id.trim().is_empty() {
+            return Err(Error::Config("attach needs a sandbox id".into()));
+        }
+        Ok(self.handle(SandboxInfo::unfetched(id)))
     }
 
     /// `POST /sandboxes`. Use [`CreateSandboxRequest::base`] for the public base template.
@@ -69,22 +75,46 @@ impl Sandboxes {
                 "create needs template_name or template_id (CreateSandboxRequest::base())".into(),
             ));
         }
+        let body = match self.o.lifetime()? {
+            Some(seconds) => {
+                let mut built = serde_json::to_value(req).map_err(Error::transport)?;
+                built["timeout"] = json!(seconds);
+                self.o.body(&built)?
+            }
+            None => self.o.body(req)?,
+        };
         let info: SandboxInfo = self
             .t
-            .post("sandboxes", req, Retry::Never, self.boot_timeout())
+            .send(
+                reqwest::Method::POST,
+                &self.o.path("sandboxes"),
+                Some(body),
+                Call::short(Retry::Never, self.o.timeout(LONG)),
+            )
             .await?;
         Ok(self.handle(info))
     }
 
-    /// `GET /sandboxes?state=…`. `states` empty = all.
-    pub async fn list(&self, states: &[&str]) -> Result<Vec<SandboxSummary>> {
+    fn list_path(&self, states: &[&str]) -> String {
         let path = if states.is_empty() {
             "sandboxes".to_owned()
         } else {
             format!("sandboxes?state={}", states.join(","))
         };
-        let l: SandboxList = self.t.get(&path).await?;
+        self.o.path(&path)
+    }
+
+    /// `GET /sandboxes?state=…`. `states` empty = all.
+    pub async fn list(&self, states: &[&str]) -> Result<Vec<SandboxSummary>> {
+        let l: SandboxList = self.t.get(&self.list_path(states)).await?;
         Ok(l.sandboxes)
+    }
+
+    /// [`list`](Self::list) with the answer's envelope: the rows, `has_more` (the answer's
+    /// `hasMore`) and the decoded answer as received.
+    pub async fn list_page(&self, states: &[&str]) -> Result<Page<SandboxSummary>> {
+        let raw: Value = self.t.get(&self.list_path(states)).await?;
+        Page::from_value(raw, "sandboxes")
     }
 
     /// `GET /sandboxes/shared`.
@@ -112,13 +142,20 @@ impl Sandboxes {
     /// `POST /sandboxes/{id}/freeze`. With `wait`, a `202` answer is followed by polling
     /// `GET` every 2 s (up to 90 s) until the state is `frozen`.
     pub async fn freeze(&self, id: &str, wait: bool) -> Result<SandboxInfo> {
+        // No body unless the caller added fields.
+        let body = self.o.body_or_none()?;
         let prepared = self
             .t
             .execute(
-                Call::short(Retry::Idempotent, LONG),
+                Call::short(Retry::Idempotent, self.o.timeout(LONG)),
                 reqwest::Method::POST,
-                &format!("sandboxes/{id}/freeze"),
-                |rb| rb.header(reqwest::header::CONTENT_LENGTH, "0"),
+                &self.o.path(&format!("sandboxes/{id}/freeze")),
+                |rb| match &body {
+                    Some(b) => rb
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(b.clone()),
+                    None => rb.header(reqwest::header::CONTENT_LENGTH, "0"),
+                },
             )
             .await?;
         let accepted = prepared.status.as_u16() == 202;
@@ -138,13 +175,15 @@ impl Sandboxes {
                 "frozen" => return Ok(info),
                 "freezing" | "running" | "starting" => {}
                 other => {
+                    let message = format!("freeze ended in state {other}");
+                    let message = self.t.scrub(&message).await;
                     return Err(Error::Conflict {
                         body: Box::new(crate::error::ApiErrorBody {
                             status: 409,
-                            message: format!("freeze ended in state {other}"),
+                            message,
                             ..Default::default()
                         }),
-                    })
+                    });
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -156,18 +195,27 @@ impl Sandboxes {
         }
     }
 
+    /// The `timeout` field of a lifetime call: the fractional one set with `with_lifetime`,
+    /// else the whole seconds of the argument.
+    fn lifetime_or(&self, seconds: Option<u64>) -> Result<Option<Value>> {
+        Ok(match self.o.lifetime()? {
+            Some(l) => Some(json!(l)),
+            None => seconds.map(|s| json!(s)),
+        })
+    }
+
     /// `POST /sandboxes/{id}/resume` (`timeout` in seconds).
     pub async fn resume(&self, id: &str, timeout: Option<u64>) -> Result<SandboxInfo> {
-        let body = match timeout {
+        let body = match self.lifetime_or(timeout)? {
             Some(t) => json!({ "timeout": t }),
             None => json!({}),
         };
         self.t
-            .post(
-                &format!("sandboxes/{id}/resume"),
-                &body,
-                Retry::Idempotent,
-                self.boot_timeout(),
+            .send(
+                reqwest::Method::POST,
+                &self.o.path(&format!("sandboxes/{id}/resume")),
+                Some(self.o.body(&body)?),
+                Call::short(Retry::Idempotent, self.o.timeout(LONG)),
             )
             .await
     }
@@ -180,20 +228,21 @@ impl Sandboxes {
         timeout: Option<u64>,
     ) -> Result<SandboxInfo> {
         let mut body = json!({ "version": version });
-        if let Some(t) = timeout {
-            body["timeout"] = json!(t);
+        if let Some(t) = self.lifetime_or(timeout)? {
+            body["timeout"] = t;
         }
         self.t
-            .post(
-                &format!("sandboxes/{id}/rollback"),
-                &body,
-                Retry::Never,
-                self.boot_timeout(),
+            .send(
+                reqwest::Method::POST,
+                &self.o.path(&format!("sandboxes/{id}/rollback")),
+                Some(self.o.body(&body)?),
+                Call::short(Retry::Never, self.o.timeout(LONG)),
             )
             .await
     }
 
-    /// `POST /sandboxes/{id}/clone` — honours `Retry-After` on 503 while the clone starts.
+    /// `POST /sandboxes/{id}/clone` — honours `Retry-After` on 503 while the clone starts
+    /// (see [`with_wait_on_busy`](Self::with_wait_on_busy)).
     pub async fn clone_sandbox(
         &self,
         id: &str,
@@ -206,11 +255,11 @@ impl Sandboxes {
         }
         let info: SandboxInfo = self
             .t
-            .json_with(
+            .send(
                 reqwest::Method::POST,
-                &format!("sandboxes/{id}/clone"),
-                Some(&body),
-                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
+                &self.o.path(&format!("sandboxes/{id}/clone")),
+                Some(self.o.body(&body)?),
+                Call::short(self.o.busy(), self.o.timeout(LONG)).deadline(LONG),
             )
             .await?;
         Ok(self.handle(info))
@@ -218,26 +267,28 @@ impl Sandboxes {
 
     /// `POST /sandboxes/{id}/timeout` (`0` clears the deadline).
     pub async fn set_timeout(&self, id: &str, seconds: u64) -> Result<()> {
+        let timeout = self.lifetime_or(Some(seconds))?;
         let _: Value = self
             .t
-            .post(
-                &format!("sandboxes/{id}/timeout"),
-                &json!({ "timeout": seconds }),
-                Retry::Idempotent,
-                self.t.timeout,
+            .send(
+                reqwest::Method::POST,
+                &self.o.path(&format!("sandboxes/{id}/timeout")),
+                Some(self.o.body(&json!({ "timeout": timeout }))?),
+                Call::short(Retry::Idempotent, self.t.timeout),
             )
             .await?;
         Ok(())
     }
 
-    /// `POST /sandboxes/{id}/reset` — boots fresh from disk.
+    /// `POST /sandboxes/{id}/reset` — boots fresh from disk. Honours `Retry-After` on 503
+    /// (see [`with_wait_on_busy`](Self::with_wait_on_busy)).
     pub async fn reset(&self, id: &str) -> Result<SandboxInfo> {
         self.t
-            .json_with(
+            .send(
                 reqwest::Method::POST,
-                &format!("sandboxes/{id}/reset"),
-                Some(&json!({})),
-                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
+                &self.o.path(&format!("sandboxes/{id}/reset")),
+                Some(self.o.body(&json!({}))?),
+                Call::short(self.o.busy(), self.o.timeout(LONG)).deadline(LONG),
             )
             .await
     }
@@ -258,12 +309,11 @@ impl Sandboxes {
         }
         let raw: Value = self
             .t
-            .json(
+            .send(
                 reqwest::Method::PATCH,
-                &format!("sandboxes/{id}/resources"),
-                Some(&body),
-                Retry::Never,
-                LONG,
+                &self.o.path(&format!("sandboxes/{id}/resources")),
+                Some(self.o.body(&body)?),
+                Call::short(Retry::Never, self.o.timeout(LONG)),
             )
             .await?;
         Ok(ResourceUpdate::from_value(raw))
@@ -272,7 +322,8 @@ impl Sandboxes {
     /// `POST /sandboxes/{id}/migrate` — move the sandbox onto another template, keeping its
     /// disk. A cold boot, like `reset`: processes are killed and memory is discarded.
     /// [`Migration::changed`] lists what differed; an empty list means the target differed in
-    /// nothing and nothing was restarted. Honours `Retry-After` on 503 (up to 120 s).
+    /// nothing and nothing was restarted. Honours `Retry-After` on 503 (up to 120 s; see
+    /// [`with_wait_on_busy`](Self::with_wait_on_busy)).
     pub async fn migrate(&self, id: &str, target: &MigrateTarget) -> Result<Migration> {
         let body = match target {
             MigrateTarget::TemplateId(t) if !t.is_empty() => json!({ "templateId": t }),
@@ -281,14 +332,29 @@ impl Sandboxes {
         };
         let raw: Value = self
             .t
-            .json_with(
+            .send(
                 reqwest::Method::POST,
-                &format!("sandboxes/{id}/migrate"),
-                Some(&body),
-                Call::short(Retry::HonourRetryAfter, self.boot_timeout()).deadline(LONG),
+                &self.o.path(&format!("sandboxes/{id}/migrate")),
+                Some(self.o.body(&body)?),
+                Call::short(self.o.busy(), self.o.timeout(LONG)).deadline(LONG),
             )
             .await?;
         Ok(Migration::from_value(raw))
+    }
+
+    fn metrics_path(id: &str, start: Option<i64>, end: Option<i64>) -> String {
+        let mut q = Vec::new();
+        if let Some(s) = start {
+            q.push(format!("start={s}"));
+        }
+        if let Some(e) = end {
+            q.push(format!("end={e}"));
+        }
+        if q.is_empty() {
+            format!("sandboxes/{id}/metrics")
+        } else {
+            format!("sandboxes/{id}/metrics?{}", q.join("&"))
+        }
     }
 
     /// `GET /sandboxes/{id}/metrics?start=&end=` (unix seconds).
@@ -298,30 +364,29 @@ impl Sandboxes {
         start: Option<i64>,
         end: Option<i64>,
     ) -> Result<Vec<MetricPoint>> {
-        let mut q = Vec::new();
-        if let Some(s) = start {
-            q.push(format!("start={s}"));
-        }
-        if let Some(e) = end {
-            q.push(format!("end={e}"));
-        }
-        let path = if q.is_empty() {
-            format!("sandboxes/{id}/metrics")
-        } else {
-            format!("sandboxes/{id}/metrics?{}", q.join("&"))
-        };
-        self.t.get(&path).await
+        self.t.get(&Self::metrics_path(id, start, end)).await
+    }
+
+    /// [`metrics`](Self::metrics) with the decoded answer as received in [`Page::raw`]
+    /// (`has_more` is `false`: the route is not paged).
+    pub async fn metrics_page(
+        &self,
+        id: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> Result<Page<MetricPoint>> {
+        let raw: Value = self.t.get(&Self::metrics_path(id, start, end)).await?;
+        Page::from_value(raw, "metrics")
     }
 
     /// `PUT /sandboxes/{id}/grants/{user_id}`.
     pub async fn grant(&self, id: &str, user_id: &str, req: &GrantRequest) -> Result<Value> {
         self.t
-            .json(
+            .send(
                 reqwest::Method::PUT,
-                &format!("sandboxes/{id}/grants/{user_id}"),
-                Some(req),
-                Retry::Idempotent,
-                self.t.timeout,
+                &self.o.path(&format!("sandboxes/{id}/grants/{user_id}")),
+                Some(self.o.body(req)?),
+                Call::short(Retry::Idempotent, self.t.timeout),
             )
             .await
     }

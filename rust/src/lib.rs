@@ -46,6 +46,8 @@ pub mod ws;
 pub use client::{Client, ClientBuilder, PoolLimits};
 pub use error::{redact, ApiErrorBody, Error, LimitInfo, Result};
 pub use oidc::{exchange_oidc_token, github_actions_token, ExchangedKey, OidcToken};
+/// The header map of [`ApiErrorBody::headers`] (re-exported from `reqwest`).
+pub use reqwest::header::HeaderMap;
 pub use sandbox::{
     BackgroundCommand, ByteStream, Command, Commands, EventStream, Files, Pty, PtySession, Sandbox,
     SeqEventStream,

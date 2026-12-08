@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 
 use crate::error::{Error, Result};
+use crate::transport::{call_options, CallOpts};
 use crate::types::*;
 
 /// Sync client.
@@ -16,7 +17,8 @@ use crate::types::*;
 pub struct Client {
     inner: crate::Client,
     rt: Arc<tokio::runtime::Runtime>,
-    boot: Option<Duration>,
+    /// What the `with_*` methods set.
+    o: CallOpts,
 }
 
 impl Client {
@@ -30,20 +32,27 @@ impl Client {
         Ok(Self {
             inner,
             rt: Arc::new(rt),
-            boot: None,
+            o: CallOpts::default(),
         })
     }
-    /// The same client with `timeout` as the request timeout of the calls that boot a
-    /// sandbox (`create_sandbox` and the handle's `resume`, `rollback`, `reset`, `migrate`)
-    /// instead of the default 120 s.
-    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.boot = Some(timeout);
-        self
-    }
+
+    // The per-call options of the async client (`crate::Sandboxes` / `crate::Templates`),
+    // applied to the sandbox and template calls of this client: `create_sandbox`,
+    // `list_sandboxes*`, `grow_sandbox_disk`, `migrate_sandbox`, `build_template`,
+    // `list_templates*`. Sandbox handles keep the request timeout only.
+    call_options!(common);
+    call_options!(lifecycle);
+
     fn sandboxes(&self) -> crate::Sandboxes {
-        match self.boot {
-            Some(t) => self.inner.sandboxes().with_request_timeout(t),
-            None => self.inner.sandboxes(),
+        crate::Sandboxes {
+            t: self.inner.t.clone(),
+            o: self.o.clone(),
+        }
+    }
+    fn templates(&self) -> crate::Templates {
+        crate::Templates {
+            t: self.inner.t.clone(),
+            o: self.o.clone(),
         }
     }
     /// Build from a [`crate::ClientBuilder`] (pools, default headers and the request hook are
@@ -82,13 +91,17 @@ impl Client {
 
     // templates
     pub fn build_template(&self, req: &TemplateBuildRequest) -> Result<TemplateBuild> {
-        self.run(self.inner.templates().build(req))
+        self.run(self.templates().build(req))
     }
     pub fn wait_template_ready(&self, id: &str, timeout: Option<Duration>) -> Result<Template> {
         self.run(self.inner.templates().wait_ready(id, timeout, None))
     }
     pub fn list_templates(&self) -> Result<Vec<Template>> {
-        self.run(self.inner.templates().list())
+        self.run(self.templates().list())
+    }
+    /// The templates with the answer's envelope (see [`crate::Templates::list_page`]).
+    pub fn list_templates_page(&self) -> Result<Page<Template>> {
+        self.run(self.templates().list_page())
     }
     pub fn shared_templates(&self) -> Result<Vec<Template>> {
         self.run(self.inner.templates().shared())
@@ -115,8 +128,19 @@ impl Client {
             rt: self.rt.clone(),
         })
     }
+    /// A handle to the sandbox `id` without a request (see [`crate::Sandboxes::attach`]).
+    pub fn attach_sandbox(&self, id: &str) -> Result<Sandbox> {
+        Ok(Sandbox {
+            inner: self.sandboxes().attach(id)?,
+            rt: self.rt.clone(),
+        })
+    }
     pub fn list_sandboxes(&self, states: &[&str]) -> Result<Vec<SandboxSummary>> {
-        self.run(self.inner.sandboxes().list(states))
+        self.run(self.sandboxes().list(states))
+    }
+    /// The sandboxes with the answer's envelope (see [`crate::Sandboxes::list_page`]).
+    pub fn list_sandboxes_page(&self, states: &[&str]) -> Result<Page<SandboxSummary>> {
+        self.run(self.sandboxes().list_page(states))
     }
     pub fn shared_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.run(self.inner.sandboxes().shared())
@@ -131,7 +155,7 @@ impl Client {
         disk_size_gb: u32,
         apply: Option<DiskApply>,
     ) -> Result<ResourceUpdate> {
-        self.run(self.inner.sandboxes().grow_disk(id, disk_size_gb, apply))
+        self.run(self.sandboxes().grow_disk(id, disk_size_gb, apply))
     }
     /// Migrate a sandbox onto another template by id.
     pub fn migrate_sandbox(&self, id: &str, target: &MigrateTarget) -> Result<Migration> {
@@ -149,6 +173,36 @@ pub struct Sandbox {
 impl Sandbox {
     fn run<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+    /// See [`crate::Sandbox::with_request_timeout`].
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.with_request_timeout(timeout);
+        self
+    }
+    /// See [`crate::Sandbox::with_wait_on_busy`] (`reset`, `migrate`).
+    pub fn with_wait_on_busy(mut self, wait: bool) -> Self {
+        self.inner = self.inner.with_wait_on_busy(wait);
+        self
+    }
+    /// See [`crate::Sandbox::with_extra_body`].
+    pub fn with_extra_body(mut self, fields: serde_json::Value) -> Self {
+        self.inner = self.inner.with_extra_body(fields);
+        self
+    }
+    /// See [`crate::Sandbox::with_extra_query`].
+    pub fn with_extra_query<I, K, V>(mut self, query: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: ToString,
+    {
+        self.inner = self.inner.with_extra_query(query);
+        self
+    }
+    /// See [`crate::Sandbox::with_lifetime`] (`set_timeout`, `resume`, `rollback`).
+    pub fn with_lifetime(mut self, seconds: f64) -> Self {
+        self.inner = self.inner.with_lifetime(seconds);
+        self
     }
     pub fn id(&self) -> &str {
         self.inner.id()
@@ -204,6 +258,10 @@ impl Sandbox {
     }
     pub fn metrics(&self, start: Option<i64>, end: Option<i64>) -> Result<Vec<MetricPoint>> {
         self.run(self.inner.metrics(start, end))
+    }
+    /// The metrics with the decoded answer as received (see [`crate::Sandbox::metrics_page`]).
+    pub fn metrics_page(&self, start: Option<i64>, end: Option<i64>) -> Result<Page<MetricPoint>> {
+        self.run(self.inner.metrics_page(start, end))
     }
     /// Run a shell command string.
     pub fn exec(&self, cmd: &str, opts: &ExecOptions) -> Result<CommandResult> {

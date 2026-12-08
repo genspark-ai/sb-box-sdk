@@ -6,13 +6,15 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::transport::{Retry, Transport};
-use crate::types::{Grant, GrantRequest, Template, TemplateBuild, TemplateBuildRequest};
+use crate::transport::{call_options, Call, CallOpts, Retry, Transport};
+use crate::types::{Grant, GrantRequest, Page, Template, TemplateBuild, TemplateBuildRequest};
 
 /// `client.templates()`.
 #[derive(Debug, Clone)]
 pub struct Templates {
     pub(crate) t: Arc<Transport>,
+    /// What the `with_*` methods set.
+    pub(crate) o: CallOpts,
 }
 
 #[derive(serde::Deserialize)]
@@ -22,6 +24,15 @@ struct TemplateList {
 }
 
 impl Templates {
+    pub(crate) fn new(t: Arc<Transport>) -> Self {
+        Self {
+            t,
+            o: CallOpts::default(),
+        }
+    }
+
+    call_options!(common);
+
     /// `POST /templates/build` — asynchronous; follow with [`Templates::wait_ready`].
     pub async fn build(&self, req: &TemplateBuildRequest) -> Result<TemplateBuild> {
         if req.image.is_none() && req.dockerfile.is_none() {
@@ -30,11 +41,11 @@ impl Templates {
             ));
         }
         self.t
-            .post(
-                "templates/build",
-                req,
-                Retry::Never,
-                Duration::from_secs(120),
+            .send(
+                reqwest::Method::POST,
+                &self.o.path("templates/build"),
+                Some(self.o.body(req)?),
+                Call::short(Retry::Never, self.o.timeout(Duration::from_secs(120))),
             )
             .await
     }
@@ -54,10 +65,14 @@ impl Templates {
             match tpl.status.as_deref() {
                 Some("ready") => return Ok(tpl),
                 Some("error") => {
+                    let build_error = match tpl.build_error {
+                        Some(e) => self.t.scrub(&e).await,
+                        None => "build failed".into(),
+                    };
                     return Err(Error::TemplateBuild {
                         template_id: id.to_owned(),
-                        build_error: tpl.build_error.unwrap_or_else(|| "build failed".into()),
-                    })
+                        build_error,
+                    });
                 }
                 _ => {}
             }
@@ -72,8 +87,15 @@ impl Templates {
 
     /// `GET /templates` — your own templates.
     pub async fn list(&self) -> Result<Vec<Template>> {
-        let l: TemplateList = self.t.get("templates").await?;
+        let l: TemplateList = self.t.get(&self.o.path("templates")).await?;
         Ok(l.templates)
+    }
+
+    /// [`list`](Self::list) with the answer's envelope: the rows, `has_more` (the answer's
+    /// `hasMore`, `false` when it has none) and the decoded answer as received.
+    pub async fn list_page(&self) -> Result<Page<Template>> {
+        let raw: Value = self.t.get(&self.o.path("templates")).await?;
+        Page::from_value(raw, "templates")
     }
 
     /// `GET /templates/shared` — templates shared with you.
@@ -95,12 +117,11 @@ impl Templates {
     /// `PUT /templates/{id}/grants/{user_id}`.
     pub async fn grant(&self, id: &str, user_id: &str, req: &GrantRequest) -> Result<Value> {
         self.t
-            .json(
+            .send(
                 reqwest::Method::PUT,
-                &format!("templates/{id}/grants/{user_id}"),
-                Some(req),
-                Retry::Idempotent,
-                self.t.timeout,
+                &self.o.path(&format!("templates/{id}/grants/{user_id}")),
+                Some(self.o.body(req)?),
+                Call::short(Retry::Idempotent, self.t.timeout),
             )
             .await
     }
