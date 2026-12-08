@@ -128,13 +128,13 @@ func drain(st *ExecStream, err error) error {
 
 func TestVersionIs030(t *testing.T) {
 	m := newMock(t)
-	if Version != "0.3.0" {
+	if !strings.HasPrefix(Version, "0.3.") {
 		t.Fatalf("Version = %q", Version)
 	}
 	if _, err := m.client(t).Limits(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ua := m.last().Header.Get("User-Agent"); !strings.HasPrefix(ua, "sbbox-go-sdk/0.3.0 ") {
+	if ua := m.last().Header.Get("User-Agent"); !strings.HasPrefix(ua, "sbbox-go-sdk/"+Version+" ") {
 		t.Fatalf("user agent %q", ua)
 	}
 }

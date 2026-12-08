@@ -13,6 +13,8 @@ from typing import IO, Any, Callable, Dict, List, Optional, Tuple, Union
 from ._client import (
     FILE_CHUNK,
     NO_DEADLINE,
+    AsyncStream,
+    Stream,
     _AsyncHTTP,
     _SyncHTTP,
     check_metadata,
@@ -369,6 +371,16 @@ class _Download:
                 pass
 
 
+def _silence(request_timeout: Optional[float]) -> Any:
+    """Budget of a long-lived stream (a command's or a terminal's ``connect``): none of its own,
+    or the caller's ``request_timeout`` as the longest the stream may stay silent."""
+    return NO_DEADLINE if request_timeout is None else float(request_timeout)
+
+
+def _identity(x: Any) -> Any:
+    return x
+
+
 def _exec_event(ev: SSEEvent) -> ExecEvent:
     try:
         payload = ev.json()
@@ -419,7 +431,8 @@ class BackgroundCommand:
         self.sandbox_id = sandbox_id
         self.exec_id = exec_id
         self.pid = pid
-        #: Output seen so far by ``connect()`` / ``result()`` on this handle.
+        #: What the last ``result()`` collected (what it returns, kept here as well; partial
+        #: when it failed). Empty until then: iterating ``connect()`` keeps nothing.
         self.stdout = ""
         self.stderr = ""
 
@@ -449,23 +462,40 @@ class BackgroundCommand:
         on_stdout: Optional[OutputCallback] = None,
         on_stderr: Optional[OutputCallback] = None,
         from_seq: Optional[int] = None,
+        request_timeout: Optional[float] = None,
     ) -> CommandResult:
         """Follow the command to its end and return its output and exit code.
 
         Attaches to the output stream (calling ``on_stdout`` / ``on_stderr`` per chunk), then
         asks for the exit status. Output produced before this handle attached is only included
-        while the server still holds it.
+        while the server still holds it. This is the call that collects: the result carries
+        the whole stdout / stderr, and ``self.stdout`` / ``self.stderr`` hold the same afterwards
+        (replacing what an earlier ``result()`` left). The stream is closed before this returns
+        or raises — also when a callback raises. ``request_timeout`` is the longest the stream may stay
+        silent (see ``connect``) and the budget of the request for the exit status after it.
         """
+        out: List[str] = []
+        err: List[str] = []
         try:
-            for ev in self.connect(from_seq=from_seq):
-                if ev.kind == "stdout" and on_stdout is not None:
-                    on_stdout(ev.data)
-                elif ev.kind == "stderr" and on_stderr is not None:
-                    on_stderr(ev.data)
+            with self.connect(from_seq=from_seq, request_timeout=request_timeout) as events:
+                for ev in events:
+                    if ev.kind == "stdout":
+                        out.append(ev.data)
+                        if on_stdout is not None:
+                            on_stdout(ev.data)
+                    elif ev.kind == "stderr":
+                        err.append(ev.data)
+                        if on_stderr is not None:
+                            on_stderr(ev.data)
         except NotFoundError:
             # No stream to follow (any more); ``wait`` says whether the command is known at all.
             pass
-        return CommandResult(stdout=self.stdout, stderr=self.stderr, exit_code=self.wait())
+        finally:
+            # What this call collected replaces what an earlier one left on the handle.
+            self.stdout, self.stderr = "".join(out), "".join(err)
+        return CommandResult(
+            stdout=self.stdout, stderr=self.stderr, exit_code=self.wait(timeout=request_timeout)
+        )
 
     def kill(self, signal: int = 9) -> None:
         """Signal the command. The API kills by pid: a handle made by ``commands.ref`` without
@@ -478,7 +508,9 @@ class BackgroundCommand:
             "POST", f"/sandboxes/{self.sandbox_id}/commands/kill", body={"pid": self.pid, "signal": signal}
         )
 
-    def connect(self, *, from_seq: Optional[int] = None) -> Iterator[ExecEvent]:
+    def connect(
+        self, *, from_seq: Optional[int] = None, request_timeout: Optional[float] = None
+    ) -> Stream[ExecEvent]:
         """Attach to the command's output stream (SSE; user guide §8.3 / §15.4).
 
         Yields ``stdout`` / ``stderr`` events carrying ``seq``, a ``gap`` event when the server had
@@ -489,15 +521,21 @@ class BackgroundCommand:
         unknown exec id, a killed sandbox) raises :class:`NotFoundError` at the first read; a
         command the server has already reaped may instead answer an ``error`` event followed by
         ``done``.
+
+        Each chunk is handed to you and not kept: iterating does not fill ``self.stdout`` /
+        ``self.stderr`` (``result()`` is the call that collects), so a long-running command
+        costs no memory here.
+
+        The result is a :class:`Stream`: iterate it, and use it in a ``with`` block (or call
+        ``close()``) when you may stop before its end, so the connection is released at once.
+        ``request_timeout`` bounds the silence of the stream: the longest it may go without
+        a byte (the wait for the answer to begin included), not how long it runs. When it is
+        exceeded the stream raises :class:`TransportError` and is closed. Not given: no bound.
         """
         params = {"from_seq": int(from_seq)} if from_seq is not None else None
-        for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
-            ev = _exec_event(sse)
-            if ev.kind == "stdout":
-                self.stdout += ev.data
-            elif ev.kind == "stderr":
-                self.stderr += ev.data
-            yield ev
+        return self._http.stream(
+            "GET", self._p("connect"), _exec_event, sse=True, params=params, timeout=_silence(request_timeout)
+        )
 
 
 class Commands:
@@ -611,11 +649,14 @@ class Files:
 
     def read_stream(
         self, path: str, *, user: Optional[str] = None, chunk_size: int = FILE_CHUNK, timeout: float = 600
-    ) -> Iterator[bytes]:
-        """The file's bytes in chunks, without holding the whole file in memory."""
-        return self._http.stream_bytes(
+    ) -> Stream[bytes]:
+        """The file's bytes in chunks, without holding the whole file in memory. A
+        :class:`Stream`: use ``with`` (or ``close()``) when you may stop before the end."""
+        return self._http.stream(
             "GET",
             f"/sandboxes/{self._id}/files/stream",
+            _identity,
+            sse=False,
             params=compact({"path": path, "user": user}),
             timeout=timeout,
             chunk_size=chunk_size,
@@ -634,9 +675,10 @@ class Files:
         out = _Download(dest)
         total = 0
         try:
-            for chunk in self.read_stream(path, user=user):
-                out.f.write(chunk)
-                total += len(chunk)
+            with self.read_stream(path, user=user) as chunks:
+                for chunk in chunks:
+                    out.f.write(chunk)
+                    total += len(chunk)
             out.commit()
         except BaseException:
             out.abort()
@@ -678,9 +720,17 @@ class Pty:
     def kill(self) -> None:
         self._http.json("POST", self._p("kill"))
 
-    def connect(self) -> Iterator[PtyEvent]:
-        for ev in self._http.sse("GET", self._p("connect"), timeout=NO_DEADLINE):
-            yield _pty_event(ev)
+    def connect(self, *, request_timeout: Optional[float] = None) -> Stream[PtyEvent]:
+        """The terminal's output, as a :class:`Stream` of events (use ``with`` or ``close()``
+        when you may stop before its end).
+
+        ``request_timeout`` bounds the silence of the stream: the longest it may go without
+        a byte (the wait for the answer to begin included), not how long it runs. When it is
+        exceeded the stream raises :class:`TransportError` and is closed. Not given: no bound.
+        """
+        return self._http.stream(
+            "GET", self._p("connect"), _pty_event, sse=True, timeout=_silence(request_timeout)
+        )
 
 
 class Ptys:
@@ -985,7 +1035,9 @@ class Sandbox(SandboxInfo):
         if on_stdout is not None or on_stderr is not None:
             out: List[str] = []
             err: List[str] = []
-            for ev in self.exec_stream(
+            # The stream is closed when this block is left: at the exit event, on an error
+            # event, and when a callback raises.
+            with self.exec_stream(
                 command,
                 cwd=cwd,
                 env=env,
@@ -994,21 +1046,22 @@ class Sandbox(SandboxInfo):
                 request_timeout=request_timeout,
                 extra_body=extra_body,
                 extra_query=extra_query,
-            ):
-                if ev.kind == "stdout":
-                    out.append(ev.data)
-                    if on_stdout is not None:
-                        on_stdout(ev.data)
-                elif ev.kind == "stderr":
-                    err.append(ev.data)
-                    if on_stderr is not None:
-                        on_stderr(ev.data)
-                elif ev.kind == "exit":
-                    return CommandResult(
-                        stdout="".join(out), stderr="".join(err), exit_code=ev.exit_code or 0
-                    )
-                elif ev.kind == "error":
-                    raise _stream_failure(ev)
+            ) as events:
+                for ev in events:
+                    if ev.kind == "stdout":
+                        out.append(ev.data)
+                        if on_stdout is not None:
+                            on_stdout(ev.data)
+                    elif ev.kind == "stderr":
+                        err.append(ev.data)
+                        if on_stderr is not None:
+                            on_stderr(ev.data)
+                    elif ev.kind == "exit":
+                        return CommandResult(
+                            stdout="".join(out), stderr="".join(err), exit_code=ev.exit_code or 0
+                        )
+                    elif ev.kind == "error":
+                        raise _stream_failure(ev)
             raise _no_exit()
         return CommandResult.from_dict(
             self._http.json(
@@ -1033,16 +1086,25 @@ class Sandbox(SandboxInfo):
         request_timeout: Optional[float] = None,
         extra_body: Extra = None,
         extra_query: Extra = None,
-    ) -> Iterator[ExecEvent]:
-        for ev in self._http.sse(
+    ) -> Stream[ExecEvent]:
+        """Run a command and get its output as it is produced: a :class:`Stream` of events
+        (``execId``, ``stdout`` / ``stderr``, then ``exit`` or ``error``).
+
+        ``for ev in sb.exec_stream(cmd)`` reads it to its end, where the stream closes itself.
+        When you may stop earlier, use it in a ``with`` block (or call ``close()``): the
+        connection is then released as the block is left, whatever the reason. Stopping to read
+        does not stop the command.
+        """
+        return self._http.stream(
             "POST",
             f"/sandboxes/{self.id}/sse/exec",
-            body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+            _exec_event,
+            sse=True,
+            body=lambda: merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
             params=merge_query(None, extra_query),
             timeout=_exec_timeout(timeout, request_timeout),
             sent=True,
-        ):
-            yield _exec_event(ev)
+        )
 
     def run_code(
         self,
@@ -1386,7 +1448,8 @@ class AsyncBackgroundCommand:
         self.sandbox_id = sandbox_id
         self.exec_id = exec_id
         self.pid = pid
-        #: Output seen so far by ``connect()`` / ``result()`` on this handle.
+        #: What the last ``result()`` collected (what it returns, kept here as well; partial
+        #: when it failed). Empty until then: iterating ``connect()`` keeps nothing.
         self.stdout = ""
         self.stderr = ""
 
@@ -1416,19 +1479,31 @@ class AsyncBackgroundCommand:
         on_stdout: Optional[OutputCallback] = None,
         on_stderr: Optional[OutputCallback] = None,
         from_seq: Optional[int] = None,
+        request_timeout: Optional[float] = None,
     ) -> CommandResult:
         """Follow the command to its end and return its output and exit code (see the sync
-        variant). Callbacks may be plain functions or coroutine functions."""
+        variant). Callbacks may be plain functions or coroutine functions. The stream is closed
+        before this returns or raises — a callback that raises and a cancellation included."""
+        out: List[str] = []
+        err: List[str] = []
         try:
-            async for ev in self.connect(from_seq=from_seq):
-                if ev.kind == "stdout":
-                    await _acall(on_stdout, ev.data)
-                elif ev.kind == "stderr":
-                    await _acall(on_stderr, ev.data)
+            async with self.connect(from_seq=from_seq, request_timeout=request_timeout) as events:
+                async for ev in events:
+                    if ev.kind == "stdout":
+                        out.append(ev.data)
+                        await _acall(on_stdout, ev.data)
+                    elif ev.kind == "stderr":
+                        err.append(ev.data)
+                        await _acall(on_stderr, ev.data)
         except NotFoundError:
             # No stream to follow (any more); ``wait`` says whether the command is known at all.
             pass
-        return CommandResult(stdout=self.stdout, stderr=self.stderr, exit_code=await self.wait())
+        finally:
+            # What this call collected replaces what an earlier one left on the handle.
+            self.stdout, self.stderr = "".join(out), "".join(err)
+        return CommandResult(
+            stdout=self.stdout, stderr=self.stderr, exit_code=await self.wait(timeout=request_timeout)
+        )
 
     async def kill(self, signal: int = 9) -> None:
         """Signal the command. The API kills by pid: a handle made by ``commands.ref`` without
@@ -1441,21 +1516,25 @@ class AsyncBackgroundCommand:
             "POST", f"/sandboxes/{self.sandbox_id}/commands/kill", body={"pid": self.pid, "signal": signal}
         )
 
-    async def connect(self, *, from_seq: Optional[int] = None) -> AsyncIterator[ExecEvent]:
+    def connect(
+        self, *, from_seq: Optional[int] = None, request_timeout: Optional[float] = None
+    ) -> AsyncStream[ExecEvent]:
         """Attach to the command's output stream (SSE; user guide §8.3 / §15.4).
 
         Same events as the sync variant: ``stdout`` / ``stderr`` (with ``seq``), ``gap``,
         ``error``, then a final ``done``. ``from_seq`` re-attaches without replay (``0`` = from
         the first event); a stream that does not exist raises :class:`NotFoundError`.
+
+        Chunks are handed to you and not kept on the handle (``result()`` collects).
+        The result is an :class:`AsyncStream` (not a coroutine): ``async for`` over it, inside
+        ``async with`` when you may stop before its end. ``request_timeout`` bounds the silence of the stream: the longest it may go without
+        a byte (the wait for the answer to begin included), not how long it runs. When it is
+        exceeded the stream raises :class:`TransportError` and is closed. Not given: no bound.
         """
         params = {"from_seq": int(from_seq)} if from_seq is not None else None
-        async for sse in self._http.sse("GET", self._p("connect"), params=params, timeout=NO_DEADLINE):
-            ev = _exec_event(sse)
-            if ev.kind == "stdout":
-                self.stdout += ev.data
-            elif ev.kind == "stderr":
-                self.stderr += ev.data
-            yield ev
+        return self._http.stream(
+            "GET", self._p("connect"), _exec_event, sse=True, params=params, timeout=_silence(request_timeout)
+        )
 
 
 class AsyncCommands:
@@ -1573,11 +1652,14 @@ class AsyncFiles:
 
     def read_stream(
         self, path: str, *, user: Optional[str] = None, chunk_size: int = FILE_CHUNK, timeout: float = 600
-    ) -> AsyncIterator[bytes]:
-        """The file's bytes in chunks (``async for``), without holding the whole file in memory."""
-        return self._http.stream_bytes(
+    ) -> AsyncStream[bytes]:
+        """The file's bytes in chunks (``async for``), without holding the whole file in memory.
+        An :class:`AsyncStream`: use ``async with`` when you may stop before the end."""
+        return self._http.stream(
             "GET",
             f"/sandboxes/{self._id}/files/stream",
+            _identity,
+            sse=False,
             params=compact({"path": path, "user": user}),
             timeout=timeout,
             chunk_size=chunk_size,
@@ -1593,9 +1675,10 @@ class AsyncFiles:
         out = _Download(dest)
         total = 0
         try:
-            async for chunk in self.read_stream(path, user=user):
-                await loop.run_in_executor(None, out.f.write, chunk)
-                total += len(chunk)
+            async with self.read_stream(path, user=user) as chunks:
+                async for chunk in chunks:
+                    await loop.run_in_executor(None, out.f.write, chunk)
+                    total += len(chunk)
             out.commit()
         except BaseException:
             out.abort()
@@ -1634,9 +1717,11 @@ class AsyncPty:
     async def kill(self) -> None:
         await self._http.json("POST", self._p("kill"))
 
-    async def connect(self) -> AsyncIterator[PtyEvent]:
-        async for ev in self._http.sse("GET", self._p("connect"), timeout=NO_DEADLINE):
-            yield _pty_event(ev)
+    def connect(self, *, request_timeout: Optional[float] = None) -> AsyncStream[PtyEvent]:
+        """The terminal's output, as an :class:`AsyncStream` of events (see the sync variant)."""
+        return self._http.stream(
+            "GET", self._p("connect"), _pty_event, sse=True, timeout=_silence(request_timeout)
+        )
 
 
 class AsyncPtys:
@@ -1931,7 +2016,9 @@ class AsyncSandbox(SandboxInfo):
         if on_stdout is not None or on_stderr is not None:
             out: List[str] = []
             err: List[str] = []
-            async for ev in self.exec_stream(
+            # The stream is closed when this block is left: at the exit event, on an error
+            # event, and when a callback raises.
+            async with self.exec_stream(
                 command,
                 cwd=cwd,
                 env=env,
@@ -1940,19 +2027,20 @@ class AsyncSandbox(SandboxInfo):
                 request_timeout=request_timeout,
                 extra_body=extra_body,
                 extra_query=extra_query,
-            ):
-                if ev.kind == "stdout":
-                    out.append(ev.data)
-                    await _acall(on_stdout, ev.data)
-                elif ev.kind == "stderr":
-                    err.append(ev.data)
-                    await _acall(on_stderr, ev.data)
-                elif ev.kind == "exit":
-                    return CommandResult(
-                        stdout="".join(out), stderr="".join(err), exit_code=ev.exit_code or 0
-                    )
-                elif ev.kind == "error":
-                    raise _stream_failure(ev)
+            ) as events:
+                async for ev in events:
+                    if ev.kind == "stdout":
+                        out.append(ev.data)
+                        await _acall(on_stdout, ev.data)
+                    elif ev.kind == "stderr":
+                        err.append(ev.data)
+                        await _acall(on_stderr, ev.data)
+                    elif ev.kind == "exit":
+                        return CommandResult(
+                            stdout="".join(out), stderr="".join(err), exit_code=ev.exit_code or 0
+                        )
+                    elif ev.kind == "error":
+                        raise _stream_failure(ev)
             raise _no_exit()
         return CommandResult.from_dict(
             await self._http.json(
@@ -1966,7 +2054,7 @@ class AsyncSandbox(SandboxInfo):
             )
         )
 
-    async def exec_stream(
+    def exec_stream(
         self,
         command: Command,
         *,
@@ -1977,16 +2065,20 @@ class AsyncSandbox(SandboxInfo):
         request_timeout: Optional[float] = None,
         extra_body: Extra = None,
         extra_query: Extra = None,
-    ) -> AsyncIterator[ExecEvent]:
-        async for ev in self._http.sse(
+    ) -> AsyncStream[ExecEvent]:
+        """Run a command and get its output as it is produced: an :class:`AsyncStream` of
+        events (not a coroutine). ``async for`` over it; inside ``async with`` when you may stop
+        before its end (see the sync variant)."""
+        return self._http.stream(
             "POST",
             f"/sandboxes/{self.id}/sse/exec",
-            body=merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
+            _exec_event,
+            sse=True,
+            body=lambda: merge_body(_exec_body(command, cwd, env, user, timeout), extra_body),
             params=merge_query(None, extra_query),
             timeout=_exec_timeout(timeout, request_timeout),
             sent=True,
-        ):
-            yield _exec_event(ev)
+        )
 
     async def run_code(
         self,

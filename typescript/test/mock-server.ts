@@ -38,6 +38,11 @@ export interface MockState {
   busyRetryAfter: string
   /** `GET /sandboxes`: the answer's `hasMore`, or `'bare'` for a bare array. */
   listShape: boolean | 'bare'
+  /**
+   * Paths of the responses the CLIENT ended: the connection was closed before the server had
+   * finished its answer (a stream the consumer stopped reading, an aborted request).
+   */
+  dropped: string[]
   /** Open file downloads of `/gated` (one chunk sent, not ended). */
   gated: http.ServerResponse[]
   /** The OIDC exchange (`POST /api/oidc/exchange`) and the keys it issued. */
@@ -93,7 +98,7 @@ export async function startMock(): Promise<{ url: string; state: MockState; clos
   const state: MockState = {
     requests: [], freezeMode: '200', freezePolls: 0, cloneRetries: 0, flakyGets: 0, hangs: [], connectFromSeq: null,
     buildPolls: 2, buildOutcome: 'ready', files: new Map(), killed: new Set(), migrateRetries: 0, writtenOverride: null,
-    oidc: freshOidc(), resetRetries: 0, busyRetryAfter: '0', listShape: false, gated: [],
+    oidc: freshOidc(), resetRetries: 0, busyRetryAfter: '0', listShape: false, gated: [], dropped: [],
   }
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -106,6 +111,7 @@ export async function startMock(): Promise<{ url: string; state: MockState; clos
         try { rec.json = JSON.parse(body.toString()) } catch { /* ignore */ }
       }
       state.requests.push(rec)
+      res.on('close', () => { if (!res.writableEnded) state.dropped.push(u.pathname.replace(/^\/api\/sb-box\/v1/, '')) })
       try {
         route(rec, res, state)
       } catch (e) {
@@ -280,6 +286,12 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
   if (rest === '/sse/exec') {
     const cmd = j.command as string[]
     if (cmd.includes('sleep')) return sse(res, [['execId', { execId: 'e1' }], ['error', { error: 'timed out', stage: 'timeout' }]])
+    if (cmd.includes('hold')) { // two events, then the stream stays open and silent
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('event: execId\ndata: {"execId":"e-hold"}\n\nid: 1\nevent: stdout\ndata: {"data":"one"}\n\nid: 2\nevent: stdout\ndata: {"data":"two"}\n\n')
+      st.hangs.push(res)
+      return
+    }
     if (cmd.includes('leak')) return sse(res, [['execId', { execId: 'e1' }], ['error', { error: `agent said ${key}`, stage: cmd.includes('late') ? 'timeout' : 'exec' }]])
     if (cmd.includes('agent')) return sse(res, [['execId', { execId: 'e1' }], ['error', { error: 'agent gone', stage: 'exec' }]])
     if (cmd.includes('noexit')) return sse(res, [['execId', { execId: 'e1' }], ['stdout', { data: 'a' }, '1']])
@@ -305,6 +317,26 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
     st.connectFromSeq = req.query.get('from_seq')
     return sse(res, [['stdout', { data: 'bg\n' }, '1'], ['stderr', { data: 'warn' }, '2'], ['gap', { error: 'output gap — ring evicted unread bytes' }], ['done', { status: 'disconnected' }]])
   }
+  if (rest === '/commands/bg-hold/connect') { // two events, then open and silent
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('id: 1\nevent: stdout\ndata: {"data":"one"}\n\nid: 2\nevent: stderr\ndata: {"data":"two"}\n\n')
+    st.hangs.push(res)
+    return
+  }
+  if (rest === '/commands/bg-hold/wait') return send(res, 200, { exitCode: 0 })
+  if (rest === '/commands/bg-mute/connect') { st.hangs.push(res); return } // never answers, not even headers
+  if (rest === '/commands/bg-drip/connect') { // a chunk every 40 ms, twelve times: never silent for long
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    let n = 0
+    const tick = setInterval(() => {
+      if (res.destroyed) return clearInterval(tick)
+      n++
+      res.write(`id: ${n}\nevent: stdout\ndata: {"data":"${n};"}\n\n`)
+      if (n === 12) { clearInterval(tick); res.end('event: done\ndata: {"status":"disconnected"}\n\n') }
+    }, 40)
+    return
+  }
+  if (rest === '/commands/bg-drip/wait') return send(res, 200, { exitCode: 0 })
   if (rest === '/commands/bg-gone/connect') return send(res, 404, { detail: 'command not found' })
   // Reaped: the stream is gone but the exit status is still held.
   if (rest === '/commands/bg-reaped/connect') return send(res, 404, { detail: 'command not found' })
@@ -339,6 +371,13 @@ function route(req: Recorded, res: http.ServerResponse, st: MockState) {
   if (rest === '/pty/pty-1/input') return send(res, 200, { status: 'ok' })
   if (rest === '/pty/pty-1/resize') return send(res, 200, { status: 'ok' })
   if (rest === '/pty/pty-1/kill') return send(res, 200, { status: 'ok' })
+  if (rest === '/pty/pty-hold/connect') { // two chunks, then open and silent
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('event: data\ndata: {"data":"$ "}\n\nevent: data\ndata: {"data":"ls"}\n\n')
+    st.hangs.push(res)
+    return
+  }
+  if (rest === '/pty/pty-mute/connect') { st.hangs.push(res); return }
   if (rest === '/pty/pty-1/connect') return sse(res, [['data', { data: '$ ' }], ['exit', { reason: 'eof', exitCode: 0 }]])
 
   return send(res, 404, { detail: 'Not Found' })

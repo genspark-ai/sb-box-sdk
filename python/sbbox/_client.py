@@ -8,11 +8,11 @@ import os
 import random
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Generic, List, Optional, Set, TypeVar, Union
 
 import httpx
 
-from ._sse import SSEEvent, aiter_sse, iter_sse
+from ._sse import aiter_sse, iter_sse
 from ._version import __version__
 from .errors import PoolTimeoutError, ResultUnknownError, TransportError, error_for_response, redact
 
@@ -55,7 +55,8 @@ def transport_error(
     ``run_code``): when the failure happened after the connection was made, the server may have
     run it, and the caller gets :class:`ResultUnknownError` instead of a plain transport error.
     """
-    msg = f"{method} {path}: {redact(exc)}"
+    # A timeout of the transport often has no text of its own: name it.
+    msg = f"{method} {path}: {redact(exc) or type(exc).__name__}"
     if isinstance(exc, httpx.PoolTimeout):
         return PoolTimeoutError(
             f"{method} {path}: no free connection in the pool ({redact(exc) or 'pool timeout'})"
@@ -159,6 +160,240 @@ def raise_for_response(resp: httpx.Response) -> None:
         text=text,
         secrets=sent_credentials(resp),
     )
+
+
+T = TypeVar("T")
+# Close tasks of async streams that were dropped without ``aclose()``: kept until they finish.
+_CLOSING: Set["asyncio.Task[None]"] = set()
+
+
+class Stream(Generic[T]):
+    """A streamed answer: an iterator that owns one HTTP response and closes it.
+
+    What ``exec_stream``, a command's or a terminal's ``connect()`` and ``files.read_stream``
+    return. Iterate it as before (``for item in stream``). The request goes out at the first
+    read. The response is closed, and its connection released,
+
+    - when the stream ends or fails (the end, an error of the stream, a timeout): before the
+      ``for`` loop is left / the error reaches you;
+    - on ``close()`` and when a ``with`` block is left, whatever the reason — this is the form
+      that guarantees it when *you* stop early (``break``, ``return``, an exception in the loop
+      body)::
+
+          with sb.exec_stream(cmd) as events:
+              for ev in events:
+                  if done(ev):
+                      break
+
+    - otherwise when the object is released. A bare ``for … break`` has no hook of its own;
+      CPython releases the loop's iterator as the loop is left when nothing else refers to it,
+      but an exception in the loop body keeps it alive for as long as its traceback.
+
+    Closing twice is harmless; a closed stream yields nothing more.
+    """
+
+    def __init__(
+        self,
+        http: httpx.Client,
+        method: str,
+        path: str,
+        build: Callable[[], Dict[str, Any]],
+        convert: Callable[[Any], T],
+        *,
+        sse: bool,
+        sent: bool = False,
+        chunk_size: int = FILE_CHUNK,
+    ) -> None:
+        self._http = http
+        self._method = method
+        self._path = path
+        self._build = build
+        self._convert = convert
+        self._sse = sse
+        self._sent = sent
+        self._chunk_size = chunk_size
+        self._resp: Optional[httpx.Response] = None
+        self._items: Optional[Iterator[Any]] = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether the stream is over: it ended, failed, or was closed."""
+        return self._closed
+
+    def _open(self) -> Iterator[Any]:
+        resp = self._http.send(self._http.build_request(**self._build()), stream=True)
+        self._resp = resp
+        if resp.status_code >= 300:
+            resp.read()
+            raise_for_response(resp)
+        return iter_sse(resp.iter_text()) if self._sse else resp.iter_bytes(self._chunk_size)
+
+    def __iter__(self) -> "Stream[T]":
+        return self
+
+    def __next__(self) -> T:
+        if self._closed:
+            raise StopIteration
+        try:
+            if self._items is None:
+                self._items = self._open()
+            return self._convert(next(self._items))
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as e:
+            # Closed under a pending read (another thread): that is the end, not a failure.
+            ended = self._closed and isinstance(e, Exception)
+            self.close()
+            if ended:
+                raise StopIteration from None
+            if isinstance(e, httpx.HTTPError):
+                raise transport_error(self._method, self._path, e, sent=self._sent) from e
+            raise
+
+    def close(self) -> None:
+        """Close the response and release its connection. Safe to call at any time, any number
+        of times; a stream that was never read sends nothing."""
+        self._closed = True
+        resp, self._resp, self._items = self._resp, None, None
+        if resp is not None:
+            resp.close()
+
+    def __enter__(self) -> "Stream[T]":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class AsyncStream(Generic[T]):
+    """The async form of :class:`Stream`: an async iterator that owns one HTTP response.
+
+    Iterate it as before (``async for item in stream``). The response is closed, and its
+    connection released,
+
+    - when the stream ends or fails, and when the task is cancelled while it waits for the
+      next item: before ``async for`` is left / the error or the cancellation reaches you;
+    - on ``await stream.aclose()`` and when an ``async with`` block is left, whatever the reason
+      — the form that guarantees it when *you* stop early (``break``, ``return``, an exception
+      or a cancellation in the loop body); ``contextlib.aclosing(stream)`` does the same::
+
+          async with sb.exec_stream(cmd) as events:
+              async for ev in events:
+                  if done(ev):
+                      break
+
+    - otherwise soon after the object is released: ``async for … break`` has no hook of its
+      own, so the close is then handed to the event loop (asyncio) and runs on its next turn,
+      not before control returns to you.
+
+    Closing twice is harmless; a closed stream yields nothing more.
+    """
+
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        method: str,
+        path: str,
+        build: Callable[[], Dict[str, Any]],
+        convert: Callable[[Any], T],
+        *,
+        sse: bool,
+        sent: bool = False,
+        chunk_size: int = FILE_CHUNK,
+    ) -> None:
+        self._http = http
+        self._method = method
+        self._path = path
+        self._build = build
+        self._convert = convert
+        self._sse = sse
+        self._sent = sent
+        self._chunk_size = chunk_size
+        self._resp: Optional[httpx.Response] = None
+        self._items: Optional[AsyncIterator[Any]] = None
+        self._closed = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the stream is over: it ended, failed, or was closed."""
+        return self._closed
+
+    async def _open(self) -> AsyncIterator[Any]:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:  # not asyncio: no fallback close for a dropped stream
+            self._loop = None
+        resp = await self._http.send(self._http.build_request(**self._build()), stream=True)
+        self._resp = resp
+        if resp.status_code >= 300:
+            await resp.aread()
+            raise_for_response(resp)
+        return aiter_sse(resp.aiter_text()) if self._sse else resp.aiter_bytes(self._chunk_size)
+
+    def __aiter__(self) -> "AsyncStream[T]":
+        return self
+
+    async def __anext__(self) -> T:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._items is None:
+                self._items = await self._open()
+            return self._convert(await self._items.__anext__())
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException as e:
+            # Closed under a pending read (another task): that is the end, not a failure.
+            ended = self._closed and isinstance(e, Exception)
+            await self.aclose()
+            if ended:
+                raise StopAsyncIteration from None
+            if isinstance(e, httpx.HTTPError):
+                raise transport_error(self._method, self._path, e, sent=self._sent) from e
+            raise
+
+    async def aclose(self) -> None:
+        """Close the response and release its connection. Safe to await at any time, any number
+        of times; a stream that was never read sends nothing."""
+        self._closed = True
+        resp, self._resp, self._items = self._resp, None, None
+        if resp is not None:
+            await resp.aclose()
+
+    async def __aenter__(self) -> "AsyncStream[T]":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    def __del__(self) -> None:
+        # Dropped without aclose() (``async for … break``): nothing can be awaited here, so the
+        # close is handed to the loop the stream was opened on.
+        resp, loop = self._resp, self._loop
+        if self._closed or resp is None or loop is None:
+            return
+        self._closed = True
+
+        def spawn() -> None:
+            task = loop.create_task(resp.aclose())
+            _CLOSING.add(task)
+            task.add_done_callback(_CLOSING.discard)
+
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(spawn)
+        except Exception:
+            pass
 
 
 class _Core:
@@ -353,45 +588,31 @@ class _SyncHTTP:
         resp = self.request(method, path, **kw)
         return _parse_body(resp)
 
-    def sse(
+    def stream(
         self,
         method: str,
         path: str,
+        convert: Callable[[Any], T],
         *,
-        body: Body = None,
+        sse: bool,
+        body: Callable[[], Body] = lambda: None,
         params: Optional[Mapping[str, Any]] = None,
         timeout: RequestTimeout = None,
         sent: bool = False,
-    ) -> Iterator[SSEEvent]:
-        kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
-        try:
-            with self._long.stream(**kw) as resp:
-                if resp.status_code >= 300:
-                    resp.read()
-                    raise_for_response(resp)
-                yield from iter_sse(resp.iter_text())
-        except httpx.HTTPError as e:
-            raise transport_error(method, path, e, sent=sent) from e
-
-    def stream_bytes(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: Optional[Mapping[str, Any]] = None,
-        timeout: RequestTimeout = None,
         chunk_size: int = FILE_CHUNK,
-    ) -> Iterator[bytes]:
-        """The response body in chunks, never held in memory as a whole (file download)."""
-        kw = self.core.build(method, path, params=params, timeout=timeout)
-        try:
-            with self._long.stream(**kw) as resp:
-                if resp.status_code >= 300:
-                    resp.read()
-                    raise_for_response(resp)
-                yield from resp.iter_bytes(chunk_size)
-        except httpx.HTTPError as e:
-            raise transport_error(method, path, e) from e
+    ) -> Stream[T]:
+        """A streamed answer (SSE events, or the body in chunks) on the long-call pool. Nothing
+        is sent, and ``body()`` is not built, before the first read."""
+        return Stream(
+            self._long,
+            method,
+            path,
+            lambda: self.core.build(method, path, params=params, body=body(), timeout=timeout, stream=sse),
+            convert,
+            sse=sse,
+            sent=sent,
+            chunk_size=chunk_size,
+        )
 
 
 class _AsyncHTTP:
@@ -479,46 +700,29 @@ class _AsyncHTTP:
         resp = await self.request(method, path, **kw)
         return _parse_body(resp)
 
-    async def sse(
+    def stream(
         self,
         method: str,
         path: str,
+        convert: Callable[[Any], T],
         *,
-        body: Body = None,
+        sse: bool,
+        body: Callable[[], Body] = lambda: None,
         params: Optional[Mapping[str, Any]] = None,
         timeout: RequestTimeout = None,
         sent: bool = False,
-    ) -> AsyncIterator[SSEEvent]:
-        kw = self.core.build(method, path, params=params, body=body, timeout=timeout, stream=True)
-        try:
-            async with self._long.stream(**kw) as resp:
-                if resp.status_code >= 300:
-                    await resp.aread()
-                    raise_for_response(resp)
-                async for ev in aiter_sse(resp.aiter_text()):
-                    yield ev
-        except httpx.HTTPError as e:
-            raise transport_error(method, path, e, sent=sent) from e
-
-    async def stream_bytes(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: Optional[Mapping[str, Any]] = None,
-        timeout: RequestTimeout = None,
         chunk_size: int = FILE_CHUNK,
-    ) -> AsyncIterator[bytes]:
-        kw = self.core.build(method, path, params=params, timeout=timeout)
-        try:
-            async with self._long.stream(**kw) as resp:
-                if resp.status_code >= 300:
-                    await resp.aread()
-                    raise_for_response(resp)
-                async for chunk in resp.aiter_bytes(chunk_size):
-                    yield chunk
-        except httpx.HTTPError as e:
-            raise transport_error(method, path, e) from e
+    ) -> AsyncStream[T]:
+        return AsyncStream(
+            self._long,
+            method,
+            path,
+            lambda: self.core.build(method, path, params=params, body=body(), timeout=timeout, stream=sse),
+            convert,
+            sse=sse,
+            sent=sent,
+            chunk_size=chunk_size,
+        )
 
 
 def normalize_command(command: Union[str, Sequence[str]]) -> List[str]:

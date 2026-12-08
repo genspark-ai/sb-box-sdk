@@ -171,7 +171,7 @@ sb.Exec(ctx, argv, &sbbox.ExecOptions{Cwd: "/w", Timeout: 120})       // exit co
 st, _ := sb.ExecStream(ctx, sbbox.ShellCommand("make test"), nil)        // SSE: stdout / stderr / exit
 for ev, ok := st.Next(); ok; ev, ok = st.Next() { fmt.Print(ev.Data) }
 sb.RunCode(ctx, "import math; math.pi", nil)                           // stateful interpreter (base template)
-bg, _ := sb.Commands.Start(ctx, []string{"npm", "run", "dev"}, nil)     // Input / Close / Wait / Kill / Connect
+bg, _ := sb.Commands.Start(ctx, []string{"npm", "run", "dev"}, nil)     // Input / Close / Wait / Kill / Connect / Result
 sb.Files.Write / Read / ReadText / ReadTo / Open / List
 sb.Files.WriteStream / WriteMany / ReadStream / Download               // large files, see below
 
@@ -180,7 +180,7 @@ res, err := sb.Exec(ctx, sbbox.ShellCommand("make test"), &sbbox.ExecOptions{
 	OnStdout: func(s string) { fmt.Print(s) },
 	OnStderr: func(s string) { fmt.Fprint(os.Stderr, s) },
 })
-res, err = bg.Result(ctx, nil) // follow a background command to its end; bg.Stdout() / bg.Stderr()
+res, err = bg.Result(ctx, nil) // follow a background command to its end: res.Stdout, res.Stderr, res.ExitCode
 
 // Disk and template
 up, _ := sb.GrowDisk(ctx, 40, nil)                                     // up.Applied, up.Pending, up.Done()
@@ -328,6 +328,41 @@ position), `*bytes.Reader`, `*bytes.Buffer`, `*strings.Reader` and anything else
 any other reader is sent with chunked transfer encoding unless you pass
 `WriteStream(ctx, path, r, &sbbox.WriteOptions{Size: n})`. Pass the size when you know it, so
 the write is checked against what the sandbox stored (`*IncompleteWriteError`).
+
+## Streams
+
+`ExecStream`, a command's `Connect` / `ConnectFrom`, a terminal's `Connect`, `Files.ReadStream`
+and the WebSocket terminal each hold one connection of the long-running pool until the stream
+ends, is closed, or its context is done. Defer `Close` on every stream you open — it is safe to
+call twice, and from another goroutine while `Next` is waiting (`Next` then returns false and
+`Err` is nil):
+
+```go
+st, err := sb.Commands.Attach(execID, 0).Connect(ctx,
+	sbbox.WithRequestTimeout(30*time.Second)) // give up when the stream is silent for 30 s
+if err != nil {
+	return err
+}
+defer st.Close()
+for ev, ok := st.Next(); ok; ev, ok = st.Next() {
+	if ev.Kind == "stdout" && strings.Contains(ev.Data, "ready") {
+		return nil // stopping early: the deferred Close releases the connection
+	}
+}
+return st.Err() // a *TransportError wrapping context.DeadlineExceeded after 30 s of silence
+```
+
+- On `Connect`, `ConnectFrom`, `Result` and a terminal's `Connect`, `WithRequestTimeout(d)` is
+  a **silence bound**: the longest wait for the response headers and then for the next bytes.
+  It is not the life of the stream — a command that keeps printing is followed for as long as
+  it runs. `Result` bounds its wait for the exit status with the same duration. Without it
+  these streams have no bound of their own. (On `ExecStream` it stays the budget of the whole
+  stream.)
+- Reading a `Connect` stream keeps nothing: each chunk goes to your loop only. `Result` is the
+  call that collects — its `CommandResult` has the whole output, and `bg.Stdout()` /
+  `bg.Stderr()` hold what the last `Result` collected.
+- `Exec` with callbacks, `Result` and `Files.Download` close their stream before they return,
+  however they return.
 
 ## Things worth knowing
 

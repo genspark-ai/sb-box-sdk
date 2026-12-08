@@ -58,7 +58,8 @@ def test_input_and_connect(shared_sandbox: sbbox.Sandbox) -> None:
     assert events[-1].kind == "done"
     assert {ev.kind for ev in events} <= {"stdout", "stderr", "done"}
     assert all(ev.seq for ev in events if ev.kind in ("stdout", "stderr"))
-    assert "got:hello\n" in cmd.stdout and "warn:hello\n" in cmd.stderr
+    assert "got:hello\n" in output(events, "stdout") and "warn:hello\n" in output(events, "stderr")
+    assert (cmd.stdout, cmd.stderr) == ("", ""), "iterating connect() keeps nothing on the handle"
     assert cmd.wait(timeout=60) == 5
 
 

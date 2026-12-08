@@ -369,6 +369,18 @@ export interface ConnectOptions {
    * the first event. Omit it to send no position.
    */
   fromSeq?: number
+  /**
+   * A silence bound in seconds: the longest the stream may go without receiving a byte (the
+   * wait for the response included) — not the life of the stream. Past it the call throws
+   * `SbBoxConnectionError` and the stream is closed. Not given: no bound. Never sent to the server.
+   */
+  requestTimeout?: number
+}
+
+/** Options of a terminal's `connect()`. */
+export interface PtyConnectOptions {
+  /** A silence bound in seconds, as on a command's `connect()`. Not given: no bound. */
+  requestTimeout?: number
 }
 
 export interface RunCodeOptions extends PassThroughOptions {

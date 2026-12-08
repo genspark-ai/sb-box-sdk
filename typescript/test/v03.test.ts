@@ -59,11 +59,11 @@ const realFetch = globalThis.fetch
 const hang: typeof fetch = (_u, i) => new Promise((_, rej) => i?.signal?.addEventListener('abort', () => rej(i.signal!.reason)))
 
 describe('version', () => {
-  it('is 0.3.0 in the code, the package and on the wire', async () => {
-    expect(SDK_VERSION).toBe('0.3.0')
-    expect(JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version).toBe('0.3.0')
+  it('is 0.3.x in the code, the package and on the wire', async () => {
+    expect(SDK_VERSION).toMatch(/^0\.3\.\d+$/)
+    expect(JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version).toBe(SDK_VERSION)
     await sb.regions()
-    expect(last().headers['user-agent']).toMatch(/^sbbox-typescript-sdk\/0\.3\.0 /)
+    expect(last().headers['user-agent']).toMatch(new RegExp(`^sbbox-typescript-sdk/${SDK_VERSION.replace(/\./g, '\\.')} `))
   })
 })
 
@@ -200,7 +200,7 @@ describe('handles by id', () => {
     await cmd.close()
     expect(await cmd.wait()).toBe(7)
     expect((await drain(cmd.connect())).map((e) => e.kind)).toEqual(['stdout', 'stderr', 'gap', 'done'])
-    expect(cmd.stdout).toBe('bg\n')
+    expect(cmd.stdout).toBe('') // 0.3.1: iterating connect() keeps nothing on the handle
     const r = await s.commands.ref('bg-1').result()
     expect(r).toEqual({ stdout: 'bg\n', stderr: 'warn', exitCode: 7 })
     reqs().length = 0

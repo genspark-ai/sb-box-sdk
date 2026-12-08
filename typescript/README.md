@@ -41,7 +41,7 @@ sandbox.state                                       // 'unknown' until you ask
 await sandbox.refresh()                             // GET the record: state, templateId, portUrl(), …
 
 const cmd = sandbox.commands.ref(execId)            // a command started earlier, by its exec id
-for await (const ev of cmd.connect({ fromSeq: 0 })) { /* … */ }
+for await (const ev of cmd.connect({ fromSeq: 0, requestTimeout: 60 })) { /* … */ }   // give up after 60 s of silence
 ```
 
 ## Configuration
@@ -58,6 +58,7 @@ for await (const ev of cmd.connect({ fromSeq: 0 })) { /* … */ }
 | `poolTimeout` | | 15 s to get a free slot, then `PoolTimeoutError`; `null` waits without limit |
 | `fetch`, `longFetch` | | your own `fetch` (proxy, custom agent); `longFetch` carries the long-running calls and defaults to `fetch` |
 | `requestTimeout` (per call) | | seconds one request of the call may take; never sent to the server. 120 s on `create`, `freeze`, `resume`, `rollback`, `clone`, `reset`, `migrate`, `growDisk` (handle methods and the `sbbox.sandboxes.<call>(id, …)` forms), `commands.start`, `pty.open`, `templates.build`; the command's `timeout` + 30 s on `exec`, `execStream`, `runCode` |
+| `requestTimeout` on a stream | | `command.connect()`, `command.result()`, `pty.connect()`: a **silence bound** — the longest the stream may go without receiving a byte (the wait for the response included), not the life of the stream. Past it: `SbBoxConnectionError`, and the stream is closed. `result()` bounds its `wait` request with the same number. Not given: no bound |
 | `waitOnBusy` (per call) | | `clone / reset / migrate ({ waitOnBusy: false })`: do not wait out `503` + `Retry-After`; the first `503` is thrown at once (`ServerError`, `retryAfter`) |
 | `extraBody`, `extraQuery` (per call) | | fields the SDK does not model yet — see "Pass-through" |
 
@@ -125,8 +126,9 @@ the key is left out of `JSON.stringify` and `console.log` output.
   - `exec(command, { cwd, envVars, user, timeout })` → `{ stdout, stderr, exitCode }` (non-zero exit is **not** an error)
   - `exec(command, { onStdout, onStderr })` streams the output to callbacks (sync or async) and still returns the full result
   - `execStream(command)` → `for await (const ev of …)` with `stdout` / `stderr` / `exit` / `error` events
+  - every stream (`execStream`, `connect()` of a command or a terminal, `files.readStream`) is an async iterator with `close()` — see "Streams"
   - `runCode(code, { language, contextId, timeout, images })` → rich results (text, html, png, …)
-  - `commands.start()` → background process with `input()`, `connect()`, `wait()`, `kill()`; `result({ onStdout, onStderr })` follows it to its end → `{ stdout, stderr, exitCode }`
+  - `commands.start()` → background process with `input()`, `connect()`, `wait()`, `kill()`; `result({ onStdout, onStderr })` follows it to its end → `{ stdout, stderr, exitCode }`. Iterating `connect()` keeps nothing on the handle; `result()` is the call that collects (and leaves what it collected in `command.stdout` / `.stderr`)
   - `commands.ref(execId, pid?)` / `pty.ref(execId, pid?)` → the same handles for a command / terminal that is already running, without a request. `kill()` on a command handle without a pid looks the pid up first (one `GET …/commands`); `connect()` on a stream that does not exist throws `NotFoundError`
   - `files.write(path, bytes | string | Blob | ReadableStream | Readable | iterable of chunks, { size })`, `files.writeMany({ path: data })`, `files.read(path)`, `files.readText(path)`, `files.readStream(path)` → chunks, `files.download(path, dest)`, `files.list(path)`
   - `pty.open({ command, rows, cols, cwd, envVars })` (SSE output) and `pty.connectWs()` (WebSocket; needs Node 22+ or `npm i ws`)
@@ -143,6 +145,26 @@ for await (const ev of sandbox.execStream(['npm', 'test'], { timeout: 300 })) {
   else if (ev.kind === 'exit') console.log('exit', ev.exitCode)
 }
 ```
+
+## Streams
+
+`execStream()`, a command's `connect()`, a terminal's `connect()` and `files.readStream()` each
+own one HTTP response. Leaving the iteration for any reason — the end, `break`, an error thrown
+in the loop, `return()` on the iterator — closes that response before control returns to you:
+the connection and its slot in `longLimits` are released at once, never at garbage collection.
+A plain `for await` is enough. For a stream you drive by hand there is `close()`:
+
+```ts
+const events = command.connect()
+const first = await events.next()
+await events.close()        // ends it now, also while a next() is waiting for data; twice is harmless
+```
+
+After a close the iterator yields nothing; a stream that was never read sends no request. Where
+the runtime has `Symbol.asyncDispose`, `await using events = command.connect()` works too. The
+calls that iterate for you — `exec(cmd, { onStdout })`, `command.result()`, `files.download()` —
+close the stream before they return or throw, also when your callback or the destination fails.
+Closing a stream does not kill the command.
 
 Building your own template:
 

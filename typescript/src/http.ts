@@ -1,6 +1,6 @@
 import { errorFromResponse, PoolTimeoutError, redact, ResultUnknownError, SbBoxConnectionError, SbBoxError } from './errors.js'
 
-export const SDK_VERSION = '0.3.0'
+export const SDK_VERSION = '0.3.1'
 export const DEFAULT_BASE_URL = 'https://www.genspark.ai/api/sb-box/v1'
 /** Seconds a request may wait for a free connection slot. */
 export const DEFAULT_POOL_TIMEOUT = 15
@@ -102,6 +102,12 @@ export interface RequestOptions {
    * stream fails with `SbBoxConnectionError`.
    */
   bodyDeadline?: boolean
+  /**
+   * Raw responses only: a silence bound in seconds, instead of `timeout`. It bounds the wait
+   * for the response headers and then every wait for the next chunk of the body — never the
+   * life of the stream. Past it the stream fails with `SbBoxConnectionError` and is closed.
+   */
+  idleTimeout?: number
   /** A long-running call (exec, streams, file transfer, wait): uses the long budget and `longFetch`. */
   long?: boolean
   /**
@@ -297,7 +303,8 @@ export class Http {
       if (streamed && opts.contentLength !== undefined) setHeader(headers, 'Content-Length', String(opts.contentLength))
     }
     const url = this.url(path, opts.query, opts.extraQuery)
-    const timeoutMs = (opts.timeout ?? this.opts.timeout) * 1000
+    const idleMs = opts.idleTimeout !== undefined ? opts.idleTimeout * 1000 : undefined
+    const timeoutMs = idleMs ?? (opts.timeout ?? this.opts.timeout) * 1000
     const maxAttempts = opts.retry ? 1 + Math.max(0, this.opts.retries) : 1
     const gate = opts.long ? this.longGate : this.gate
     const doFetch = (opts.long ? this.opts.longFetch : undefined) ?? this.opts.fetch
@@ -328,7 +335,8 @@ export class Http {
       const ac = new AbortController()
       const onAbort = () => ac.abort(opts.signal?.reason)
       opts.signal?.addEventListener('abort', onAbort, { once: true })
-      const timer = setTimeout(() => ac.abort(new Error(`request timed out after ${timeoutMs / 1000}s`)), timeoutMs)
+      let timedOut = false
+      const timer = setTimeout(() => { timedOut = true; ac.abort(new Error(`request timed out after ${timeoutMs / 1000}s`)) }, timeoutMs)
       const disarm = () => {
         clearTimeout(timer)
         opts.signal?.removeEventListener('abort', onAbort)
@@ -360,13 +368,15 @@ export class Http {
           return res
         }
         // The slot is held until the body ends or is cancelled, whoever owns its deadline.
-        const bounded = opts.bodyDeadline !== false
-        if (!bounded) disarm()
+        const bounded = idleMs === undefined && opts.bodyDeadline !== false
+        // Without a body deadline only the timer goes: the caller's signal stays connected
+        // until the body ends, so that closing the stream aborts a read that is waiting.
+        if (!bounded) clearTimeout(timer)
         const release = () => {
-          if (bounded) disarm()
+          disarm()
           releaseSlot()
         }
-        return guardBody(res, ac.signal, release, `${method} ${path}`, `stream timed out after ${timeoutMs / 1000}s`, opts.sent, secrets)
+        return guardBody(res, ac, release, `${method} ${path}`, () => (timedOut ? `stream timed out after ${timeoutMs / 1000}s` : undefined), opts.sent, secrets, idleMs)
       }
       if (res.ok) {
         try {
@@ -433,20 +443,32 @@ export class Http {
  * Re-wrap a streaming response so the SDK sees its end: `release` runs once the body ends
  * (normally, with an error, or cancelled by the reader), a failure surfaces to the reader as
  * `SbBoxConnectionError` (`ResultUnknownError` for a `sent` call), and an abort of the
- * request's signal — the body deadline — as a timeout.
+ * request by its body deadline as a timeout. With `idleMs`, every wait for the next chunk is
+ * bounded: past it the request is aborted (the connection is closed) and the reader gets a
+ * timeout.
  */
-function guardBody(res: Response, signal: AbortSignal, release: () => void, what: string, timeoutMsg: string, sent?: boolean, secrets?: readonly (string | undefined)[]): Response {
+function guardBody(
+  res: Response, ac: AbortController, release: () => void, what: string, deadlineMsg: () => string | undefined,
+  sent?: boolean, secrets?: readonly (string | undefined)[], idleMs?: number,
+): Response {
   const reader = res.body!.getReader()
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       let chunk: ReadableStreamReadResult<Uint8Array>
+      let silent = false
+      const idle = idleMs === undefined ? undefined : setTimeout(() => {
+        silent = true
+        ac.abort(new Error(`no data for ${idleMs / 1000}s`))
+      }, idleMs)
       try {
         chunk = await reader.read()
       } catch (e) {
         release()
-        const msg = signal.aborted ? timeoutMsg : e instanceof Error ? e.message : String(e)
+        const msg = silent ? `stream timed out: no data for ${idleMs! / 1000}s` : deadlineMsg() ?? (e instanceof Error ? e.message : String(e))
         controller.error(transportError(`${what}: ${redact(msg)}`, e, sent, secrets))
         return
+      } finally {
+        if (idle !== undefined) clearTimeout(idle)
       }
       if (chunk.done) {
         release()

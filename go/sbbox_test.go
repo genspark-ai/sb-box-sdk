@@ -50,7 +50,7 @@ func TestAuthAndUserAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := m.last()
-	if r.Header.Get("X-Api-Key") != testKey || !strings.HasPrefix(r.Header.Get("User-Agent"), "sbbox-go-sdk/0.3.0 ") {
+	if r.Header.Get("X-Api-Key") != testKey || !strings.HasPrefix(r.Header.Get("User-Agent"), "sbbox-go-sdk/"+Version+" ") {
 		t.Fatalf("headers: %v", r.Header)
 	}
 	bad := m.client(t, WithAPIKey("gsk-wrong"))
@@ -1588,15 +1588,15 @@ func TestBackgroundResultCollectsOutputAndExitCode(t *testing.T) {
 	if m.last().Path != "/sandboxes/sbx-1/commands/bg1/wait" || m.connectFromSeq != "" {
 		t.Fatalf("last call: %s from_seq=%q", m.last().Path, m.connectFromSeq)
 	}
-	// Connect on its own fills the handle as well; FromSeq re-attaches.
+	// Connect on its own keeps nothing on the handle (0.3.1); FromSeq re-attaches.
 	bg2 := sb.Commands.Attach("bg1", 4242)
 	st, _ := bg2.Connect(ctx)
 	for _, ok := st.Next(); ok; _, ok = st.Next() {
 	}
-	if bg2.Stdout() != "bg out" || bg2.Stderr() != "warn" {
-		t.Fatalf("connect accumulates: %q %q", bg2.Stdout(), bg2.Stderr())
+	if bg2.Stdout() != "" || bg2.Stderr() != "" {
+		t.Fatalf("connect must not accumulate: %q %q", bg2.Stdout(), bg2.Stderr())
 	}
-	if r, err := bg2.Result(ctx, &ResultOptions{FromSeq: 2}); err != nil || m.connectFromSeq != "2" || r.Stdout != "bg outbg out" {
+	if r, err := bg2.Result(ctx, &ResultOptions{FromSeq: 2}); err != nil || m.connectFromSeq != "2" || r.Stdout != "bg out" {
 		t.Fatalf("from seq: %v %q %+v", err, m.connectFromSeq, r)
 	}
 	if r, err := sb.Commands.Attach("bg1", 1).Result(ctx, nil); err != nil || r.ExitCode != 7 {

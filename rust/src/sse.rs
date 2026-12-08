@@ -69,17 +69,26 @@ impl SseParser {
     }
 }
 
-/// Turn a byte stream into an SSE event stream.
+/// Turn a byte stream into an SSE event stream. Dropping the event stream drops the byte
+/// stream, and with it the response it reads.
 pub fn events<S>(bytes: S) -> impl Stream<Item = Result<SseEvent>>
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
+{
+    events_of(bytes.map(|chunk| chunk.map_err(Error::transport)))
+}
+
+/// [`events`] over chunks whose failures are already the crate's errors.
+pub(crate) fn events_of<S>(bytes: S) -> impl Stream<Item = Result<SseEvent>>
+where
+    S: Stream<Item = Result<Bytes>>,
 {
     let parser = SseParser::default();
     bytes
         .scan(parser, |p, chunk| {
             let items: Vec<Result<SseEvent>> = match chunk {
                 Ok(b) => p.feed(&b).into_iter().map(Ok).collect(),
-                Err(e) => vec![Err(Error::transport(e))],
+                Err(e) => vec![Err(e)],
             };
             std::future::ready(Some(futures_util::stream::iter(items)))
         })

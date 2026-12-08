@@ -1,10 +1,11 @@
-import { errorFromResponse, IncompleteWriteError, NotFoundError, ResultUnknownError, SbBoxError, WaitTimeoutError } from './errors.js'
+import { errorFromResponse, IncompleteWriteError, NotFoundError, redact, ResultUnknownError, SbBoxError, WaitTimeoutError } from './errors.js'
 import { ensureStringMap, lifetime, listResult, needId, type Http } from './http.js'
 import { parseJsonData, parseSse } from './sse.js'
+import { makeStream, type SbBoxStream } from './stream.js'
 import type {
   CloneOptions, CodeResult, CommandResult, ConnectOptions, ExecEvent, ExecOptions, FileEntry, FreezeOptions, Grant,
   GrantOptions, GrowDiskOptions, ListResult, MetricPoint, MigrateOptions, Migration, OutputHandlers, PassThroughOptions,
-  ProcessInfo, PtyEvent, PtyOpenOptions, PtyOptions, ReadStreamOptions, ResetOptions, ResourceUpdate, ResumeOptions,
+  ProcessInfo, PtyEvent, PtyOpenOptions, PtyOptions, PtyConnectOptions, ReadStreamOptions, ResetOptions, ResourceUpdate, ResumeOptions,
   RollbackOptions, RunCodeOptions, SandboxInfo, SandboxState, SandboxVersion, StartCommandOptions, WaitOptions,
   WritableLike, WriteData, WriteManyOptions, WriteOptions,
 } from './types.js'
@@ -212,9 +213,12 @@ export class BackgroundCommand {
 
   private out = ''
   private err = ''
-  /** Standard output seen so far by `connect()` / `result()` on this handle. */
+  /**
+   * Standard output collected by the last `result()` on this handle; `''` until then.
+   * Iterating `connect()` keeps nothing here.
+   */
   get stdout(): string { return this.out }
-  /** Standard error seen so far by `connect()` / `result()` on this handle. */
+  /** Standard error collected by the last `result()` on this handle; `''` until then. */
   get stderr(): string { return this.err }
 
   private p(suffix: string) { return `/sandboxes/${encodeURIComponent(this.sandboxId)}/commands/${encodeURIComponent(this.execId)}${suffix}` }
@@ -230,7 +234,12 @@ export class BackgroundCommand {
 
   /** Block until the command exits; returns its exit code. `timeout` is seconds (default 600). */
   async wait(timeout = 600): Promise<number> {
-    const r = await this.http.request<{ exitCode: number }>(this.p('/wait'), { method: 'POST', timeout: timeout + 30, long: true })
+    return this.waitWithin(timeout + 30)
+  }
+
+  /** The `wait` request, with `budget` seconds for the request itself. */
+  private async waitWithin(budget: number): Promise<number> {
+    const r = await this.http.request<{ exitCode: number }>(this.p('/wait'), { method: 'POST', timeout: budget, long: true })
     return r.exitCode
   }
 
@@ -239,29 +248,46 @@ export class BackgroundCommand {
    * stream (calling `onStdout` / `onStderr` per chunk; an async callback is awaited), then asks
    * for the exit status. Output produced before this handle attached is only included while the
    * server still holds it.
+   *
+   * This is the call that collects: it returns the stdout / stderr it saw and leaves exactly
+   * that in `stdout` / `stderr` of the handle (a second call replaces it; a call that fails
+   * part-way leaves what it had collected). `requestTimeout` is the silence bound of the stream
+   * (see `connect`) and also the budget of the `wait` request that follows. The stream is
+   * closed before this returns or throws, also when a callback throws.
    */
   async result(opts: OutputHandlers & ConnectOptions = {}): Promise<CommandResult> {
-    const events = this.connect({ fromSeq: opts.fromSeq })
-    while (true) {
-      let next: IteratorResult<ExecEvent>
-      try {
-        next = await events.next()
-      } catch (e) {
-        // No stream to follow (any more); `wait` says whether the command is known at all.
-        if (e instanceof NotFoundError && e.status === 404) break
-        throw e
+    const events = this.connect({ fromSeq: opts.fromSeq, requestTimeout: opts.requestTimeout })
+    // `result()` is the call that collects; `connect()` itself keeps nothing.
+    let stdout = ''
+    let stderr = ''
+    try {
+      while (true) {
+        let next: IteratorResult<ExecEvent>
+        try {
+          next = await events.next()
+        } catch (e) {
+          // No stream to follow (any more); `wait` says whether the command is known at all.
+          if (e instanceof NotFoundError && e.status === 404) break
+          throw e
+        }
+        if (next.done) break
+        const ev = next.value
+        if (ev.kind === 'stdout') {
+          stdout += ev.data ?? ''
+          await opts.onStdout?.(ev.data ?? '')
+        } else if (ev.kind === 'stderr') {
+          stderr += ev.data ?? ''
+          await opts.onStderr?.(ev.data ?? '')
+        }
       }
-      if (next.done) break
-      const ev = next.value
-      try {
-        if (ev.kind === 'stdout') await opts.onStdout?.(ev.data ?? '')
-        else if (ev.kind === 'stderr') await opts.onStderr?.(ev.data ?? '')
-      } catch (e) {
-        await events.return(undefined) // a failing callback closes the stream
-        throw e
-      }
+    } finally {
+      // The handle holds what this call collected (also when it ends in an error).
+      this.out = stdout
+      this.err = stderr
+      await events.close() // whatever ended the loop — a failing callback included — the stream is closed
     }
-    return { stdout: this.out, stderr: this.err, exitCode: await this.wait() }
+    // With `requestTimeout`, the follow-up `wait` request is bounded by the same number.
+    return { stdout, stderr, exitCode: await (opts.requestTimeout !== undefined ? this.waitWithin(opts.requestTimeout) : this.wait()) }
   }
 
   /**
@@ -289,17 +315,27 @@ export class BackgroundCommand {
    * A stream that does not exist (an unknown exec id, a killed sandbox) throws `NotFoundError`
    * when it is opened — on the first iteration; a command the server already reaped may instead
    * answer an `error` event followed by `done`.
+   *
+   * `requestTimeout` is a silence bound (seconds): the longest the stream may go without
+   * receiving a byte, the wait for the response included — not the life of the stream. Past it
+   * the iteration throws `SbBoxConnectionError` and the stream is closed. Not given: no bound.
+   *
+   * Leaving the iteration (the end, `break`, a throw, `return()`, `close()`) closes the stream
+   * and its connection at once.
    */
-  async *connect(opts: ConnectOptions = {}): AsyncGenerator<ExecEvent> {
+  connect(opts: ConnectOptions = {}): SbBoxStream<ExecEvent> {
+    return makeStream((signal) => this.follow(opts, signal))
+  }
+
+  private async *follow(opts: ConnectOptions, signal: AbortSignal): AsyncGenerator<ExecEvent> {
     const res = await this.http.raw(this.p('/connect'), {
-      headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true,
+      headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true, signal,
+      idleTimeout: opts.requestTimeout,
       query: opts.fromSeq !== undefined ? { from_seq: opts.fromSeq } : undefined,
     })
-    for await (const ev of execEvents(res)) {
-      if (ev.kind === 'stdout') this.out += ev.data ?? ''
-      else if (ev.kind === 'stderr') this.err += ev.data ?? ''
-      yield ev
-    }
+    // Each chunk goes to the consumer and nowhere else: a long-running command costs no
+    // memory beyond the chunk in hand.
+    yield* execEvents(res)
   }
 }
 
@@ -394,9 +430,9 @@ export class Files {
     return new Uint8Array(await res.arrayBuffer())
   }
 
-  private async open(path: string, opts: ReadStreamOptions): Promise<ReadableStream<Uint8Array> | null> {
+  private async open(path: string, opts: ReadStreamOptions, signal?: AbortSignal): Promise<ReadableStream<Uint8Array> | null> {
     const res = await this.http.raw(this.p('/stream'), {
-      query: { path, user: opts.user }, timeout: opts.timeout ?? 600, retry: true, long: true,
+      query: { path, user: opts.user }, timeout: opts.timeout ?? 600, retry: true, long: true, signal,
     })
     return res.body
   }
@@ -404,10 +440,15 @@ export class Files {
   /**
    * The file's bytes in chunks, as they arrive, without holding the whole file in memory:
    * `for await (const chunk of sandbox.files.readStream(path))`. The request is made on the
-   * first iteration; leaving the loop early closes the connection.
+   * first iteration; leaving the loop (`break`, a throw, `return()`, `close()`) closes the
+   * connection at once.
    */
-  async *readStream(path: string, opts: ReadStreamOptions = {}): AsyncGenerator<Uint8Array> {
-    yield* bodyChunks(await this.open(path, opts))
+  readStream(path: string, opts: ReadStreamOptions = {}): SbBoxStream<Uint8Array> {
+    return makeStream((signal) => this.chunks(path, opts, signal))
+  }
+
+  private async *chunks(path: string, opts: ReadStreamOptions, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+    yield* bodyChunks(await this.open(path, opts, signal))
   }
 
   /**
@@ -481,9 +522,21 @@ export class PtySession {
     await this.http.request(this.p('/kill'), { method: 'POST' })
   }
 
-  /** Stream terminal output (SSE). Ends with a `exit` event. */
-  async *connect(): AsyncGenerator<PtyEvent> {
-    const res = await this.http.raw(this.p('/connect'), { headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true })
+  /**
+   * Stream terminal output (SSE). Ends with a `exit` event. `requestTimeout` is a silence bound
+   * (seconds): the longest the stream may go without receiving a byte, the wait for the response
+   * included; past it the iteration throws `SbBoxConnectionError` and the stream is closed. Not
+   * given: no bound. Leaving the iteration (`break`, a throw, `return()`, `close()`) closes the
+   * stream and its connection at once.
+   */
+  connect(opts: PtyConnectOptions = {}): SbBoxStream<PtyEvent> {
+    return makeStream((signal) => this.follow(opts, signal))
+  }
+
+  private async *follow(opts: PtyConnectOptions, signal: AbortSignal): AsyncGenerator<PtyEvent> {
+    const res = await this.http.raw(this.p('/connect'), {
+      headers: { Accept: 'text/event-stream' }, timeout: 3600, bodyDeadline: false, long: true, signal, idleTimeout: opts.requestTimeout,
+    })
     if (!res.body) return
     for await (const m of parseSse(res.body)) {
       const d = parseJsonData<Record<string, unknown>>(m) ?? {}
@@ -496,6 +549,10 @@ export class PtySession {
   }
 }
 
+/**
+ * Callbacks of `pty.connectWs`. A handler that throws closes the socket; the failure is then
+ * passed to `onError` (as `handler failed: …`) when there is one.
+ */
 export interface PtyWsHandlers {
   onData?: (data: string, seq?: number) => void
   onExit?: (exitCode: number) => void
@@ -504,12 +561,19 @@ export interface PtyWsHandlers {
 
 /** A terminal over the WebSocket transport (`GET /sandboxes/{id}/ws/pty`). */
 export class PtyWebSocket {
+  private closed = false
+
   constructor(private readonly ws: WsLike) {}
 
   input(data: string): void { this.ws.send(JSON.stringify({ type: 'stdin', data })) }
   resize(rows: number, cols: number): void { this.ws.send(JSON.stringify({ type: 'resize', rows, cols })) }
   kill(): void { this.ws.send(JSON.stringify({ type: 'kill' })) }
-  close(): void { this.ws.close() }
+  /** Close the socket. Closing twice is harmless. */
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    this.ws.close()
+  }
 }
 
 interface WsLike {
@@ -574,25 +638,45 @@ export class Pty {
       ws = new Ctor(url.toString(), { headers })
     }
 
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener('open', () => resolve())
-      ws.addEventListener('error', (ev) => reject(new SbBoxError({ status: 0, message: `pty websocket error: ${ev.message ?? 'connection failed'}`, secrets: [apiKey] })))
-    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve())
+        ws.addEventListener('error', (ev) => reject(new SbBoxError({ status: 0, message: `pty websocket error: ${ev.message ?? 'connection failed'}`, secrets: [apiKey] })))
+      })
+    } catch (e) {
+      try { ws.close() } catch { /* never opened */ }
+      throw e
+    }
+    const session = new PtyWebSocket(ws)
     const start: Record<string, unknown> = {}
     if (opts.command) start.command = opts.command
     if (opts.cwd) start.cwd = opts.cwd
     if (opts.rows) start.rows = opts.rows
     if (opts.cols) start.cols = opts.cols
     if (opts.envVars) start.envVars = ensureStringMap('envVars', opts.envVars)
-    ws.send(JSON.stringify(start))
+    try {
+      ws.send(JSON.stringify(start))
+    } catch (e) {
+      session.close()
+      throw e
+    }
     ws.addEventListener('message', (ev) => {
       let frame: Record<string, unknown>
       try { frame = JSON.parse(String(ev.data)) } catch { return }
-      if (frame.type === 'stdout') handlers.onData?.(String(frame.data ?? ''), typeof frame.seq === 'number' ? frame.seq : undefined)
-      else if (frame.type === 'exit') handlers.onExit?.(Number(frame.exitCode ?? 0))
-      else if (frame.type === 'error') handlers.onError?.(String(frame.error ?? ''))
+      try {
+        if (frame.type === 'stdout') handlers.onData?.(String(frame.data ?? ''), typeof frame.seq === 'number' ? frame.seq : undefined)
+        else if (frame.type === 'exit') handlers.onExit?.(Number(frame.exitCode ?? 0))
+        else if (frame.type === 'error') handlers.onError?.(String(frame.error ?? ''))
+      } catch (e) {
+        // A handler that throws ends the terminal's stream: the socket is closed first. The
+        // failure is then reported to `onError`; without one (or when `onError` itself threw)
+        // it goes where it went before, to the runtime's handling of a throwing listener.
+        session.close()
+        if (!handlers.onError || frame.type === 'error') throw e
+        handlers.onError(redact(`handler failed: ${e instanceof Error ? e.message : String(e)}`))
+      }
     })
-    return new PtyWebSocket(ws)
+    return session
   }
 }
 
@@ -836,14 +920,20 @@ export class Sandbox {
 
   /**
    * Run a command and stream its output as it is produced. Never retried; a connection lost
-   * after the request was sent throws `ResultUnknownError`.
+   * after the request was sent throws `ResultUnknownError`. Leaving the iteration (`break`, a
+   * throw, `return()`, `close()`) closes the stream and its connection at once; the command
+   * itself is not killed by that.
    */
-  async *execStream(command: string | string[], opts: ExecOptions = {}): AsyncGenerator<ExecEvent> {
+  execStream(command: string | string[], opts: ExecOptions = {}): SbBoxStream<ExecEvent> {
+    return makeStream((signal) => this.streamExec(command, opts, signal))
+  }
+
+  private async *streamExec(command: string | string[], opts: ExecOptions, signal: AbortSignal): AsyncGenerator<ExecEvent> {
     const body = execBody(command, opts, true, 600)
     const res = await this.http.raw(this.p('/sse/exec'), {
       method: 'POST', json: body, headers: { Accept: 'text/event-stream' },
       timeout: opts.requestTimeout ?? (body.timeout as number) + EXEC_MARGIN,
-      long: true, sent: true, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
+      long: true, sent: true, signal, extraBody: opts.extraBody, extraQuery: opts.extraQuery,
     })
     yield* execEvents(res)
   }

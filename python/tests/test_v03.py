@@ -752,10 +752,10 @@ def test_py_typed_ships_with_the_package() -> None:
     assert '[tool.setuptools.package-data]\nsbbox = ["py.typed"]' in pyproject
 
 
-def test_version_is_0_3_0(api: MockAPI, client: sbbox.Client) -> None:
-    assert sbbox.__version__ == "0.3.0"
+def test_version_is_in_the_user_agent(api: MockAPI, client: sbbox.Client) -> None:
+    assert sbbox.__version__ == "0.3.1"
     client.regions()
-    assert api.last.headers["user-agent"].startswith("sbbox-python-sdk/0.3.0 ")
+    assert api.last.headers["user-agent"].startswith("sbbox-python-sdk/0.3.1 ")
 
 
 def test_a_redirect_is_an_error_not_a_result(api: MockAPI, client: sbbox.Client, tmp_path: Path) -> None:

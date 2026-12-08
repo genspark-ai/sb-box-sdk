@@ -2290,7 +2290,8 @@ async fn background_result_collects_output_and_exit_code() {
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(below(reqs.last().unwrap()), "/commands/bg1/wait");
 
-    // What `connect` sees lands on the handle too (clones share it).
+    // What `result` collected is on the handle's clones too; reading `connect` keeps
+    // nothing (0.4.1: it used to fill the handle).
     let other = sb
         .commands()
         .start("job", &ExecOptions::default())
@@ -2298,6 +2299,11 @@ async fn background_result_collects_output_and_exit_code() {
         .unwrap();
     let twin = other.clone();
     other.connect().await.unwrap().count().await;
+    assert_eq!(
+        (twin.stdout(), twin.stderr()),
+        (String::new(), String::new())
+    );
+    other.result(|_| {}, |_| {}).await.unwrap();
     assert_eq!((twin.stdout(), twin.stderr()), ("bg".into(), "warn".into()));
 }
 
@@ -3400,8 +3406,12 @@ async fn every_listed_call_takes_a_request_timeout() {
             "call {i} did not time out: {e:?}"
         );
     }
-    // exec / exec_stream / run_code: the request may have been acted on.
-    assert!(matches!(errors[5], Some(Error::ResultUnknown(_))));
+    // exec / exec_stream / run_code: the request may have been acted on — these keep their
+    // "result unknown" (a command's or a terminal's stream times out as a plain transport
+    // error).
+    for i in [5, 6, 7, 8] {
+        assert!(matches!(errors[i], Some(Error::ResultUnknown(_))), "{i}");
+    }
     // The budget is not sent: the command's own timeout is unchanged.
     let reqs = server.received_requests().await.unwrap();
     let exec = reqs.iter().find(|r| r.url.path().ends_with("/exec"));
@@ -4958,4 +4968,663 @@ fn blocking_v04_surface() {
     assert!(c.build_template(&build).unwrap_err().is_transport());
     let mut patient = sb.clone().with_request_timeout(Duration::from_secs(5));
     assert_eq!(patient.freeze(true).unwrap().state, "frozen");
+}
+
+// ---------------------------------------------------------------------------------------
+// 0.4.1 (the 0.3.1 rules of API.md): a stream ends when its consumer does, and a silence
+// bound on command and PTY streams. The mock below watches each connection: it records
+// when the client closes it.
+// ---------------------------------------------------------------------------------------
+
+/// A raw HTTP/1.1 server of streamed answers that never finishes one by itself: after
+/// what it has to say it waits for the client to close the connection, and counts it.
+#[derive(Clone)]
+struct Streams {
+    addr: String,
+    /// Request lines, lower-cased, in order.
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Connections the client closed while the server was still holding the answer open.
+    closed: Arc<AtomicUsize>,
+}
+
+fn chunk(data: &str) -> Vec<u8> {
+    format!("{:x}\r\n{data}\r\n", data.len()).into_bytes()
+}
+
+const SSE_HEAD: &[u8] =
+    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+
+impl Streams {
+    async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let me = Self {
+            addr: listener.local_addr().unwrap().to_string(),
+            requests: Arc::default(),
+            closed: Arc::default(),
+        };
+        let srv = me.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv = srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut bytes = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut bytes).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&bytes[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let line = head.lines().next().unwrap_or_default().to_owned();
+                    srv.requests.lock().unwrap().push(line.clone());
+                    let stdout = |s: &str| {
+                        chunk(&format!(
+                            "id: 1\nevent: stdout\ndata: {{\"data\":\"{s}\"}}\n\n"
+                        ))
+                    };
+                    if line.contains("/commands/stuck/connect") {
+                        // A stream that ends properly; the wait after it never answers.
+                        let _ = sock.write_all(SSE_HEAD).await;
+                        let _ = sock.write_all(&stdout("hi")).await;
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        return;
+                    } else if line.contains("/commands/stuck/wait") {
+                        // Not even the response headers.
+                    } else if line.contains("/wait ") {
+                        let body = r#"{"exitCode":0}"#;
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(answer.as_bytes()).await;
+                        return;
+                    } else if line.contains("/commands/never/connect") {
+                        // Not even the response headers.
+                    } else if line.contains("/commands/slow/connect") {
+                        // Alive but slow: a chunk every 80 ms, then a proper end.
+                        let _ = sock.write_all(SSE_HEAD).await;
+                        for i in 0..8 {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let _ = sock.write_all(&stdout(&i.to_string())).await;
+                        }
+                        let done = chunk("event: done\ndata: {\"status\":\"disconnected\"}\n\n");
+                        let _ = sock.write_all(&done).await;
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        return;
+                    } else if line.contains("/files/stream") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 1000\r\n\r\n0123456789")
+                            .await;
+                    } else if line.contains("/pty/") {
+                        let _ = sock.write_all(SSE_HEAD).await;
+                        let data = chunk("event: data\ndata: {\"data\":\"$ \"}\n\n");
+                        let _ = sock.write_all(&data).await;
+                    } else {
+                        // sse/exec and a command's connect: one chunk of output, then silence.
+                        let _ = sock.write_all(SSE_HEAD).await;
+                        let _ = sock.write_all(&stdout("hi")).await;
+                    }
+                    let _ = sock.flush().await;
+                    // Hold the answer open until the client goes away (or give up).
+                    let gone = async {
+                        loop {
+                            match sock.read(&mut bytes).await {
+                                Ok(n) if n > 0 => continue,
+                                _ => break,
+                            }
+                        }
+                    };
+                    if tokio::time::timeout(Duration::from_secs(20), gone)
+                        .await
+                        .is_ok()
+                    {
+                        srv.closed.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        me
+    }
+
+    fn builder(&self) -> sbbox::ClientBuilder {
+        Client::builder()
+            .api_key(KEY)
+            .base_url(format!("http://{}/v1", self.addr))
+            .retries(0)
+    }
+
+    fn sandbox(&self) -> sbbox::Sandbox {
+        // One slot in the long pool: a stream that kept its slot would starve the next call.
+        self.builder()
+            .long_limits(sbbox::PoolLimits::new(1))
+            .pool_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap()
+            .sandboxes()
+            .attach("sbx-1")
+            .unwrap()
+    }
+
+    /// Wait until the server has seen `n` connections closed by the client.
+    async fn closed(&self, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while self.closed.load(Ordering::SeqCst) < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the client closed {} connection(s), not {n}: {:?}",
+                self.closed.load(Ordering::SeqCst),
+                self.requests.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.closed.load(Ordering::SeqCst), n);
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_stream_closes_its_connection() {
+    let srv = Streams::start().await;
+    let sb = srv.sandbox();
+    let o = ExecOptions::default();
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    let pty = sb.pty().attach("p1", None).unwrap();
+
+    // exec_stream: read one event, drop.
+    let mut events = sb.exec_stream("x", &o).await.unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ExecEvent::Stdout(_)))
+    ));
+    drop(events);
+    srv.closed(1).await;
+
+    // A command's stream, in its three forms.
+    let mut events = cmd.connect().await.unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ExecEvent::Stdout(_)))
+    ));
+    drop(events);
+    srv.closed(2).await;
+    let mut events = cmd.connect_from(0).await.unwrap();
+    events.next().await.unwrap().unwrap();
+    drop(events);
+    srv.closed(3).await;
+    let mut events = cmd.connect_with_seq(None).await.unwrap();
+    let (seq, _) = events.next().await.unwrap().unwrap();
+    assert_eq!(seq, Some(1));
+    drop(events);
+    srv.closed(4).await;
+
+    // A terminal's stream.
+    let mut events = pty.connect().await.unwrap();
+    assert!(matches!(events.next().await, Some(Ok(ExecEvent::Data(_)))));
+    drop(events);
+    srv.closed(5).await;
+
+    // A file stream.
+    let mut body = sb.files().read_stream("/big", None).await.unwrap();
+    assert_eq!(&body.next().await.unwrap().unwrap()[..], b"0123456789");
+    drop(body);
+    srv.closed(6).await;
+
+    // A stream dropped before it was read at all, and one left by `break`.
+    drop(sb.exec_stream("x", &o).await.unwrap());
+    srv.closed(7).await;
+    let mut events = cmd.connect().await.unwrap();
+    #[allow(clippy::never_loop)]
+    while let Some(ev) = events.next().await {
+        ev.unwrap();
+        break;
+    }
+    drop(events);
+    srv.closed(8).await;
+    // Every stream gave its one pool slot back: eight streams went through one slot.
+    assert_eq!(srv.requests().len(), 8);
+}
+
+#[tokio::test]
+async fn an_sdk_driven_loop_that_ends_early_closes_its_connection() {
+    let srv = Streams::start().await;
+    let sb = srv.sandbox();
+    let o = ExecOptions::default();
+    let tmp = Scratch::new("early-exit");
+
+    // A callback that fails — in Rust, one that panics: the stream goes with the call.
+    let h = sb.clone();
+    let task = tokio::spawn(async move {
+        h.exec_with(
+            "x",
+            &ExecOptions::default(),
+            |_| panic!("consumer failed"),
+            |_| {},
+        )
+        .await
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    srv.closed(1).await;
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    let c = cmd.clone();
+    let task = tokio::spawn(async move { c.result(|_| panic!("consumer failed"), |_| {}).await });
+    assert!(task.await.unwrap_err().is_panic());
+    srv.closed(2).await;
+
+    // The call is cancelled in the middle of the stream: its future is dropped.
+    let mut seen = 0;
+    let call = sb.exec_with("x", &o, |_| seen += 1, |_| {});
+    assert!(tokio::time::timeout(Duration::from_millis(200), call)
+        .await
+        .is_err());
+    assert_eq!(seen, 1, "the stream was being read when it was cancelled");
+    srv.closed(3).await;
+    let mut got = String::new();
+    tokio::select! {
+        _ = cmd.result(|d| got.push_str(d), |_| {}) => panic!("the stream never ends by itself"),
+        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+    }
+    srv.closed(4).await;
+    assert_eq!(got, "hi", "the stream was being read when it was cancelled");
+    let files = sb.files();
+    let download = files.download("/big", tmp.path("f"), None);
+    assert!(tokio::time::timeout(Duration::from_millis(200), download)
+        .await
+        .is_err());
+    srv.closed(5).await;
+    assert!(names(&tmp).is_empty());
+    // Cancelled while still waiting for the response headers.
+    let never = sb.commands().attach("never", None).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), never.connect())
+            .await
+            .is_err()
+    );
+    srv.closed(6).await;
+    // The slot is free again every time.
+    drop(sb.exec_stream("x", &o).await.unwrap());
+    srv.closed(7).await;
+}
+
+#[cfg(feature = "ws")]
+#[tokio::test]
+async fn dropping_the_websocket_pty_closes_its_connection() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let seen = closed.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                    return;
+                };
+                let _first = ws.next().await;
+                let _ = ws
+                    .send(Message::Text(r#"{"type":"stdout","data":"$ "}"#.into()))
+                    .await;
+                // Hold the socket until the client goes away.
+                while let Some(Ok(_)) = ws.next().await {}
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let c = Client::builder()
+        .api_key(KEY)
+        .base_url(format!("http://{addr}/v1"))
+        .build()
+        .unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    for n in 1..=2 {
+        let mut pty = sb.pty().connect_ws(&PtyOptions::default()).await.unwrap();
+        assert!(matches!(pty.next().await, Some(Ok(ExecEvent::Data(_)))));
+        if n == 1 {
+            drop(pty);
+        } else {
+            // Cancelled while waiting for the next event.
+            assert!(tokio::time::timeout(Duration::from_millis(100), pty.next())
+                .await
+                .is_err());
+            drop(pty);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while closed.load(Ordering::SeqCst) < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "socket {n} stayed open"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_streams_end_with_their_consumer() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(Streams::start());
+    let c = sbbox::blocking::Client::build(
+        srv.builder()
+            .long_limits(sbbox::PoolLimits::new(1))
+            .pool_timeout(Duration::from_millis(500)),
+    )
+    .unwrap();
+    let sb = c.attach_sandbox("sbx-1").unwrap();
+    let o = ExecOptions::default();
+    // The consumer's callback fails (panics) on the first event / chunk.
+    let calls: [Box<dyn Fn() + '_>; 3] = [
+        Box::new(|| {
+            let _ = sb.exec_stream("x", &o, |_| panic!("consumer failed"));
+        }),
+        Box::new(|| {
+            let _ = sb.exec_with("x", &o, |_| panic!("consumer failed"), |_| {});
+        }),
+        Box::new(|| {
+            let _ = sb.read_file_stream("/big", |_| panic!("consumer failed"));
+        }),
+    ];
+    for (i, call) in calls.iter().enumerate() {
+        assert!(catch_unwind(AssertUnwindSafe(call)).is_err());
+        rt.block_on(srv.closed(i + 1));
+    }
+    // The async handle's silence bound works under the blocking client's runtime as well.
+    let cmd = sb
+        .as_async()
+        .commands()
+        .attach("bg1", None)
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(200));
+    let e = rt.block_on(cmd.result(|_| {}, |_| {})).unwrap_err();
+    assert!(matches!(e, Error::Transport(_)), "{e:?}");
+    rt.block_on(srv.closed(4));
+}
+
+// ---------- silence bound ----------
+
+#[tokio::test]
+async fn a_silence_bound_fires_after_the_gap_and_closes_the_connection() {
+    let srv = Streams::start().await;
+    let sb = srv.sandbox();
+    let bound = Duration::from_millis(200);
+    let timed_out = |e: &Error| {
+        assert!(matches!(e, Error::Transport(_)), "{e:?}");
+        assert!(
+            e.is_transport() && e.to_string().contains("timed out"),
+            "{e}"
+        );
+    };
+
+    // A command's stream: the first chunk arrives, then nothing.
+    let cmd = sb
+        .commands()
+        .attach("bg1", Some(42))
+        .unwrap()
+        .with_request_timeout(bound);
+    let started = std::time::Instant::now();
+    let mut events = cmd.connect().await.unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ExecEvent::Stdout(_)))
+    ));
+    timed_out(&events.next().await.unwrap().unwrap_err());
+    let took = started.elapsed();
+    assert!(took >= bound && took < Duration::from_secs(3), "{took:?}");
+    // The response is gone before the caller drops the stream, and the stream is over.
+    srv.closed(1).await;
+    assert!(events.next().await.is_none());
+    drop(events);
+
+    // The same through connect_from / connect_with_seq, and through result().
+    let mut events = cmd.connect_from(0).await.unwrap();
+    events.next().await.unwrap().unwrap();
+    timed_out(&events.next().await.unwrap().unwrap_err());
+    srv.closed(2).await;
+    let mut events = cmd.connect_with_seq(3).await.unwrap();
+    events.next().await.unwrap().unwrap();
+    timed_out(&events.next().await.unwrap().unwrap_err());
+    srv.closed(3).await;
+    let mut got = String::new();
+    let e = cmd.result(|d| got.push_str(d), |_| {}).await.unwrap_err();
+    timed_out(&e);
+    // What arrived before the stream failed is on the handle; the streams above left nothing.
+    assert_eq!((got.as_str(), cmd.stdout().as_str()), ("hi", "hi"));
+    srv.closed(4).await;
+
+    // A terminal's stream.
+    let pty = sb
+        .pty()
+        .attach("p1", None)
+        .unwrap()
+        .with_request_timeout(bound);
+    let mut events = pty.connect().await.unwrap();
+    assert!(matches!(events.next().await, Some(Ok(ExecEvent::Data(_)))));
+    timed_out(&events.next().await.unwrap().unwrap_err());
+    srv.closed(5).await;
+    assert!(events.next().await.is_none());
+
+    // It bounds the wait for the response headers too.
+    let never = sb
+        .commands()
+        .attach("never", None)
+        .unwrap()
+        .with_request_timeout(bound);
+    let started = std::time::Instant::now();
+    timed_out(&never.connect().await.err().unwrap());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    srv.closed(6).await;
+
+    // It is never sent to the server.
+    let requests = srv.requests();
+    assert_eq!(
+        requests[0],
+        "get /v1/sandboxes/sbx-1/commands/bg1/connect http/1.1"
+    );
+    assert_eq!(
+        requests[2],
+        "get /v1/sandboxes/sbx-1/commands/bg1/connect?from_seq=3 http/1.1"
+    );
+    assert_eq!(
+        requests[4],
+        "get /v1/sandboxes/sbx-1/pty/p1/connect http/1.1"
+    );
+}
+
+#[tokio::test]
+async fn a_silence_bound_resets_on_every_byte_and_is_off_unless_given() {
+    let srv = Streams::start().await;
+    let sb = srv.sandbox();
+
+    // Slow but alive: eight chunks 80 ms apart take far longer than the 300 ms bound.
+    let slow = sb
+        .commands()
+        .attach("slow", None)
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let mut events = slow.connect().await.unwrap();
+    let mut out = String::new();
+    let mut done = false;
+    while let Some(ev) = events.next().await {
+        match ev.unwrap() {
+            ExecEvent::Stdout(d) => out.push_str(&d),
+            ExecEvent::Done => done = true,
+            _ => {}
+        }
+    }
+    assert_eq!((out.as_str(), done), ("01234567", true));
+    assert!(started.elapsed() > Duration::from_millis(600));
+    drop(events);
+    // result() follows the same stream to its end, then asks for the exit status.
+    let r = slow.result(|_| {}, |_| {}).await.unwrap();
+    assert_eq!((r.exit_code, r.stdout.as_str()), (0, "01234567"));
+
+    // Not given: a silent stream stays open, as before — on a handle made from a sandbox
+    // handle that has a request timeout of its own, too.
+    let patient = sb.clone().with_request_timeout(Duration::from_millis(100));
+    for cmd in [
+        sb.commands().attach("bg1", None).unwrap(),
+        patient.commands().attach("bg1", None).unwrap(),
+    ] {
+        let mut events = cmd.connect().await.unwrap();
+        events.next().await.unwrap().unwrap();
+        let waited = tokio::time::timeout(Duration::from_millis(500), events.next()).await;
+        assert!(waited.is_err(), "the stream ended by itself: {waited:?}");
+    }
+    let pty = patient.pty().attach("p1", None).unwrap();
+    let mut events = pty.connect().await.unwrap();
+    events.next().await.unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), events.next())
+            .await
+            .is_err()
+    );
+}
+
+// ---------- output accumulation ----------
+
+#[tokio::test]
+async fn reading_a_command_stream_keeps_nothing_and_result_collects() {
+    // A long stream: 2000 chunks of 1 kB of stdout, some stderr, then the end.
+    let line = "x".repeat(1000);
+    let mut body = String::new();
+    for i in 0..2000 {
+        body.push_str(&format!(
+            "id: {}\nevent: stdout\ndata: {{\"data\":\"{line}\"}}\n\n",
+            i + 1
+        ));
+    }
+    body.push_str("event: stderr\ndata: {\"data\":\"warn\"}\n\n");
+    body.push_str("event: done\ndata: {\"status\":\"disconnected\"}\n\n");
+    let server = v4_server().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sandboxes/sbx-1/commands/bg1/connect"))
+        .respond_with(sse(&body))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let c = builder(&server).build().unwrap();
+    let sb = c.sandboxes().attach("sbx-1").unwrap();
+    let cmd = sb.commands().attach("bg1", Some(42)).unwrap();
+    let twin = cmd.clone();
+
+    // Every form of the stream hands the chunks over and leaves the handle empty.
+    let mut bytes = 0;
+    let mut events = cmd.connect().await.unwrap();
+    while let Some(ev) = events.next().await {
+        if let ExecEvent::Stdout(d) = ev.unwrap() {
+            bytes += d.len();
+        }
+    }
+    assert_eq!(bytes, 2_000_000);
+    drop(events);
+    assert_eq!(cmd.connect_from(0).await.unwrap().count().await, 2002);
+    assert_eq!(cmd.connect_with_seq(5).await.unwrap().count().await, 2002);
+    for handle in [&cmd, &twin] {
+        assert!(handle.stdout().is_empty() && handle.stderr().is_empty());
+    }
+
+    // result() is the call that collects: it returns everything, and the handle (and its
+    // clones) hold the same afterwards.
+    let mut chunks = 0;
+    let r = cmd.result(|_| chunks += 1, |_| {}).await.unwrap();
+    assert_eq!(
+        (r.stdout.len(), r.stderr.as_str(), r.exit_code),
+        (2_000_000, "warn", 7)
+    );
+    assert_eq!(chunks, 2000);
+    assert_eq!(
+        (twin.stdout().len(), twin.stderr().as_str()),
+        (2_000_000, "warn")
+    );
+    // A second result() holds its own collection, not the two added up; and a stream read
+    // afterwards does not add to it either.
+    let again = cmd.result(|_| {}, |_| {}).await.unwrap();
+    assert_eq!(again.stdout.len(), 2_000_000);
+    cmd.connect().await.unwrap().count().await;
+    assert_eq!(cmd.stdout().len(), 2_000_000);
+
+    // exec_stream and a terminal's stream never kept anything: there is no handle to keep it on.
+    let o = ExecOptions::default();
+    assert_eq!(sb.exec_stream("x", &o).await.unwrap().count().await, 4);
+    let pty = sb.pty().attach("p1", None).unwrap();
+    assert_eq!(pty.connect().await.unwrap().count().await, 2);
+}
+
+#[tokio::test]
+async fn result_bounds_its_wait_and_a_stream_never_awaited_sends_nothing() {
+    let srv = Streams::start().await;
+    let sb = srv.sandbox();
+    let o = ExecOptions::default();
+
+    // A call that is made but never awaited sends no request: in Rust the request goes out
+    // when the future is polled, and the stream exists once the response headers are in.
+    let cmd = sb.commands().attach("bg1", None).unwrap();
+    let pty = sb.pty().attach("p1", None).unwrap();
+    drop(sb.exec_stream("x", &o));
+    drop(cmd.connect());
+    drop(cmd.connect_from(0));
+    drop(cmd.result(|_| {}, |_| {}));
+    drop(pty.connect());
+    let files = sb.files();
+    drop(files.read_stream("/big", None));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(srv.requests().is_empty(), "{:?}", srv.requests());
+
+    // result() with a request timeout: the stream ends, the wait that follows never
+    // answers — it is given up after the same duration, and its connection closed.
+    let stuck = sb
+        .commands()
+        .attach("stuck", None)
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let e = stuck.result(|_| {}, |_| {}).await.unwrap_err();
+    assert!(matches!(e, Error::Transport(_)), "{e:?}");
+    assert!(e.to_string().contains("timed out"), "{e}");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+    srv.closed(1).await;
+    assert_eq!(
+        srv.requests(),
+        [
+            "get /v1/sandboxes/sbx-1/commands/stuck/connect http/1.1",
+            "post /v1/sandboxes/sbx-1/commands/stuck/wait http/1.1",
+        ]
+    );
+    // A result that fails part-way leaves what it had collected on the handle.
+    assert_eq!(stuck.stdout(), "hi");
+    // wait() by itself, and result() without a request timeout, wait as long as it takes.
+    let waited = tokio::time::timeout(Duration::from_millis(500), stuck.wait()).await;
+    assert!(waited.is_err(), "{waited:?}");
+    srv.closed(2).await;
+    let unbounded = sb.commands().attach("stuck", None).unwrap();
+    let waited =
+        tokio::time::timeout(Duration::from_millis(500), unbounded.result(|_| {}, |_| {})).await;
+    assert!(waited.is_err(), "{waited:?}");
+    srv.closed(3).await;
+
+    // A download that fails locally (the destination cannot be created) drops the
+    // response before it returns.
+    let tmp = Scratch::new("local-failure");
+    let e = files
+        .download("/big", tmp.path("no/such/dir/out"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "{e:?}");
+    srv.closed(4).await;
+    assert!(names(&tmp).is_empty());
 }

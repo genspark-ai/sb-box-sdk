@@ -6,6 +6,7 @@ with client.sandboxes.create() as sb:          # public base image
     print(sb.exec("echo hello").stdout)
 """
 
+from ._client import AsyncStream, Stream
 from ._version import __version__
 from .client import AsyncClient, Client
 from .errors import (
@@ -72,6 +73,7 @@ __all__ = [
     "AsyncClient",
     "AsyncPty",
     "AsyncSandbox",
+    "AsyncStream",
     "AuthenticationError",
     "BackgroundCommand",
     "Client",
@@ -117,6 +119,7 @@ __all__ = [
     "SandboxVersion",
     "SbBoxError",
     "ServerError",
+    "Stream",
     "Template",
     "TemplateBuild",
     "TemplateBuildError",
