@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -300,42 +301,41 @@ type BackgroundCommand struct {
 	sb     *Sandbox
 
 	mu     sync.Mutex
-	stdout strings.Builder
-	stderr strings.Builder
+	stdout string
+	stderr string
 }
 
-// Stdout returns the standard output seen so far by Connect / ConnectFrom /
-// Result on this handle.
+// Stdout returns the standard output the last Result on this handle
+// collected ("" before one). Reading a Connect / ConnectFrom stream keeps
+// nothing on the handle: each chunk goes to the consumer only.
 func (b *BackgroundCommand) Stdout() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.stdout.String()
+	return b.stdout
 }
 
-// Stderr returns the standard error seen so far by Connect / ConnectFrom /
-// Result on this handle.
+// Stderr returns the standard error the last Result on this handle collected
+// ("" before one); see Stdout.
 func (b *BackgroundCommand) Stderr() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.stderr.String()
-}
-
-func (b *BackgroundCommand) record(ev ExecEvent) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	switch ev.Kind {
-	case "stdout":
-		b.stdout.WriteString(ev.Data)
-	case "stderr":
-		b.stderr.WriteString(ev.Data)
-	}
+	return b.stderr
 }
 
 // Result follows the command to its end and returns its output and exit
 // code: it attaches to the output stream (calling opts.OnStdout / OnStderr
 // per chunk), then asks for the exit status. Output produced before this
-// handle attached is only included while the server still holds it.
-func (b *BackgroundCommand) Result(ctx context.Context, opts *ResultOptions) (*CommandResult, error) {
+// handle attached is only included while the server still holds it. Result
+// is the call that collects: the output it read is in the returned
+// CommandResult, and is what Stdout / Stderr of the handle hold afterwards
+// (also when Result fails part-way).
+//
+// WithRequestTimeout(d) is the silence bound of the output stream, as on
+// Connect — Result fails with a *TransportError when the stream delivers
+// nothing for longer than d — and the budget of the wait for the exit status
+// that follows it. The stream is closed before Result returns, however it
+// returns (a panic in a callback included).
+func (b *BackgroundCommand) Result(ctx context.Context, opts *ResultOptions, callOpts ...CallOption) (*CommandResult, error) {
 	if opts == nil {
 		opts = &ResultOptions{}
 	}
@@ -346,31 +346,60 @@ func (b *BackgroundCommand) Result(ctx context.Context, opts *ResultOptions) (*C
 	case opts.FromStart:
 		from = new(int64)
 	}
-	st, err := b.connect(ctx, from)
-	switch {
-	case IsNotFound(err):
-		// Already exited and no longer attachable: only the exit status is left.
-	case err != nil:
+	st, err := b.connect(ctx, from, callOpts)
+	if err != nil && !IsNotFound(err) {
 		return nil, err
-	default:
-		for ev, ok := st.Next(); ok; ev, ok = st.Next() {
-			switch {
-			case ev.Kind == "stdout" && opts.OnStdout != nil:
-				opts.OnStdout(ev.Data)
-			case ev.Kind == "stderr" && opts.OnStderr != nil:
-				opts.OnStderr(ev.Data)
-			}
-		}
-		_ = st.Close()
-		if err := st.Err(); err != nil {
-			return nil, &TransportError{Err: err}
-		}
 	}
-	code, err := b.Wait(ctx)
+	// A 404: already exited and no longer attachable — there is no stream to
+	// follow, only the exit status is left.
+	var stdout, stderr string
+	var streamErr error
+	if st != nil {
+		stdout, stderr, streamErr = followStream(st, opts)
+	}
+	b.mu.Lock()
+	b.stdout, b.stderr = stdout, stderr
+	b.mu.Unlock()
+	if streamErr != nil {
+		return nil, streamErr
+	}
+	// The wait for the exit status has the same bound as the stream.
+	budget := time.Duration(-1)
+	if d := silenceBound(callOpts); d > 0 {
+		budget = d
+	}
+	code, err := b.wait(ctx, budget)
 	if err != nil {
 		return nil, err
 	}
-	return &CommandResult{Stdout: b.Stdout(), Stderr: b.Stderr(), ExitCode: code}, nil
+	return &CommandResult{Stdout: stdout, Stderr: stderr, ExitCode: code}, nil
+}
+
+// followStream reads a command's output stream to its end, handing each
+// chunk to the callbacks, and returns the output it read. The stream is
+// closed when it returns, however it returns.
+func followStream(st *ExecStream, opts *ResultOptions) (stdout, stderr string, err error) {
+	defer st.Close()
+	var out, errOut strings.Builder
+	for ev, ok := st.Next(); ok; ev, ok = st.Next() {
+		switch ev.Kind {
+		case "stdout":
+			out.WriteString(ev.Data)
+			if opts.OnStdout != nil {
+				opts.OnStdout(ev.Data)
+			}
+		case "stderr":
+			errOut.WriteString(ev.Data)
+			if opts.OnStderr != nil {
+				opts.OnStderr(ev.Data)
+			}
+		}
+	}
+	err = st.Err()
+	if err != nil && !IsTransport(err) {
+		err = &TransportError{Err: err}
+	}
+	return out.String(), errOut.String(), err
 }
 
 func startBody(command []string, opts *StartOptions) map[string]any {
@@ -450,10 +479,15 @@ func (b *BackgroundCommand) Close(ctx context.Context) error {
 
 // Wait blocks until the command exits and returns its exit code.
 func (b *BackgroundCommand) Wait(ctx context.Context) (int, error) {
+	return b.wait(ctx, -1)
+}
+
+// wait is Wait with a budget for the request (negative: none).
+func (b *BackgroundCommand) wait(ctx context.Context, timeout time.Duration) (int, error) {
 	var out struct {
 		ExitCode int `json:"exitCode"`
 	}
-	err := b.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: b.path("/wait"), timeout: -1, long: true}, &out)
+	err := b.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: b.path("/wait"), timeout: timeout, long: true}, &out)
 	return out.ExitCode, err
 }
 
@@ -492,7 +526,10 @@ func (b *BackgroundCommand) Kill(ctx context.Context, signal int) error {
 }
 
 // Connect attaches to the command's output stream (SSE; user guide §8.3 /
-// §15.4). The output it yields is also kept on the handle (Stdout / Stderr).
+// §15.4). Each chunk is handed to the consumer and nothing is kept: reading
+// the stream does not fill Stdout / Stderr of the handle, so a long-running
+// command costs no memory beyond the chunk in hand (Result is the call that
+// collects).
 // The stream yields "stdout" / "stderr" events carrying Seq, a "gap"
 // event when the server had to drop unread output, "error" on a server-side
 // failure, and a final "done" event once the command has exited. Detaching
@@ -500,22 +537,45 @@ func (b *BackgroundCommand) Kill(ctx context.Context, signal int) error {
 // a command the server already reaped) is a *NotFoundError, not an empty
 // stream; a reaped command may also answer an "error" event followed by
 // "done". Connect sends no position.
-func (b *BackgroundCommand) Connect(ctx context.Context) (*ExecStream, error) {
-	return b.connect(ctx, nil)
+//
+// The stream holds a connection until it ends, is closed, or ctx is done:
+// defer its Close. It has no deadline of its own — it lasts as long as the
+// command. WithRequestTimeout(d) gives it a silence bound: the longest it may
+// wait for the response headers, and then for the next bytes, without
+// receiving any. It is not the life of the stream (one that keeps delivering
+// runs on), time the consumer takes between two events does not count, and it
+// is never sent to the server. When it is exceeded the call (or Next, with
+// Err) fails with a *TransportError wrapping context.DeadlineExceeded and the
+// response is closed; the command keeps running. Other options are ignored.
+//
+// The request is sent here, not at the first Next: a stream that is opened
+// has made its request, so close it even when it is never read.
+func (b *BackgroundCommand) Connect(ctx context.Context, opts ...CallOption) (*ExecStream, error) {
+	return b.connect(ctx, nil, opts)
 }
 
 // ConnectFrom is Connect re-attaching after fromSeq (the last Seq you
 // processed) so nothing is replayed. 0 is a position too: from the first
 // event (from_seq=0). A negative fromSeq sends no position, like Connect.
-func (b *BackgroundCommand) ConnectFrom(ctx context.Context, fromSeq int64) (*ExecStream, error) {
+// It takes the options of Connect.
+func (b *BackgroundCommand) ConnectFrom(ctx context.Context, fromSeq int64, opts ...CallOption) (*ExecStream, error) {
 	if fromSeq < 0 {
-		return b.connect(ctx, nil)
+		return b.connect(ctx, nil, opts)
 	}
-	return b.connect(ctx, &fromSeq)
+	return b.connect(ctx, &fromSeq, opts)
 }
 
-func (b *BackgroundCommand) connect(ctx context.Context, fromSeq *int64) (*ExecStream, error) {
-	spec := &requestSpec{method: http.MethodGet, path: b.path("/connect"), timeout: -1, accept: "text/event-stream", long: true}
+// silenceBound is the WithRequestTimeout of a long-lived stream: there it
+// bounds each wait for bytes, not the stream.
+func silenceBound(opts []CallOption) time.Duration {
+	if d := newCallConfig(opts).requestTimeout; d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (b *BackgroundCommand) connect(ctx context.Context, fromSeq *int64, opts []CallOption) (*ExecStream, error) {
+	spec := &requestSpec{method: http.MethodGet, path: b.path("/connect"), timeout: -1, accept: "text/event-stream", long: true, idle: silenceBound(opts)}
 	if fromSeq != nil {
 		spec.query = url.Values{"from_seq": {strconv.FormatInt(*fromSeq, 10)}}
 	}
@@ -523,7 +583,7 @@ func (b *BackgroundCommand) connect(ctx context.Context, fromSeq *int64) (*ExecS
 	if err != nil {
 		return nil, err
 	}
-	return &ExecStream{sse: newSSEReader(resp.Body), observe: b.record}, nil
+	return &ExecStream{sse: newSSEReader(resp.Body)}, nil
 }
 
 // Files covers the sandbox filesystem.
@@ -930,9 +990,14 @@ func (s *PtySession) Kill(ctx context.Context) error {
 	return s.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: s.path("/kill")}, nil)
 }
 
-// Connect streams the terminal's output (SSE).
-func (s *PtySession) Connect(ctx context.Context) (*PtyStream, error) {
-	resp, err := s.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: s.path("/connect"), timeout: -1, accept: "text/event-stream", long: true})
+// Connect streams the terminal's output (SSE). The stream holds a connection
+// until it ends, is closed, or ctx is done: defer its Close.
+// WithRequestTimeout(d) is its silence bound, as on a command's Connect: the
+// longest wait for the response headers and for the next bytes; on expiry
+// Next returns false and Err is a *TransportError wrapping
+// context.DeadlineExceeded.
+func (s *PtySession) Connect(ctx context.Context, opts ...CallOption) (*PtyStream, error) {
+	resp, err := s.sb.c.do(ctx, &requestSpec{method: http.MethodGet, path: s.path("/connect"), timeout: -1, accept: "text/event-stream", long: true, idle: silenceBound(opts)})
 	if err != nil {
 		return nil, err
 	}
@@ -1022,21 +1087,53 @@ func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
 		release()
 		return nil, err
 	}
-	return &PtyWS{conn: conn, release: release}, nil
+	ws := &PtyWS{conn: conn, release: release}
+	// The context the terminal was opened with ends it, like every stream.
+	ws.stop = context.AfterFunc(ctx, ws.drop)
+	return ws, nil
 }
 
-// PtyWS is a WebSocket terminal.
+// PtyWS is a WebSocket terminal. It holds its connection (and a slot of the
+// pool for long-running calls) until the terminal exits, Close is called, or
+// the context ConnectWS was given is done: defer Close. Close is idempotent
+// and may be called while Next is waiting; after it Next returns false.
 type PtyWS struct {
 	conn    *wsConn
 	release func()
+	stop    func() bool
+	once    sync.Once
+	// closed: the consumer called Close; frames already read from the socket
+	// are not handed out after it.
+	closed atomic.Bool
+}
+
+// drop closes the socket and gives the pool slot back, once. It is what the
+// context watcher runs.
+func (w *PtyWS) drop() {
+	w.once.Do(func() {
+		_ = w.conn.conn.Close()
+		w.release()
+	})
+}
+
+// finish is drop for the reader's side (the terminal ended, the socket
+// broke): the context watcher is unregistered first.
+func (w *PtyWS) finish() {
+	if w.stop != nil {
+		w.stop()
+	}
+	w.drop()
 }
 
 // Next returns the next output / exit / error event; false on close.
 func (w *PtyWS) Next() (PtyEvent, bool) {
 	for {
+		if w.closed.Load() {
+			return PtyEvent{}, false
+		}
 		msg, err := w.conn.readText()
-		if err != nil {
-			w.release()
+		if err != nil || w.closed.Load() {
+			w.finish()
 			return PtyEvent{}, false
 		}
 		var f struct {
@@ -1052,10 +1149,10 @@ func (w *PtyWS) Next() (PtyEvent, bool) {
 		case "stdout", "data":
 			return PtyEvent{Data: f.Data}, true
 		case "exit":
-			w.release()
+			w.finish()
 			return PtyEvent{Exit: true, ExitCode: f.ExitCode, Reason: "exit"}, true
 		case "error":
-			w.release()
+			w.finish()
 			return PtyEvent{Exit: true, Error: f.Error}, true
 		}
 	}
@@ -1074,5 +1171,17 @@ func (w *PtyWS) Resize(rows, cols int) error {
 // Kill ends the terminal process.
 func (w *PtyWS) Kill() error { return w.conn.writeJSON(map[string]string{"type": "kill"}) }
 
-// Close closes the connection.
-func (w *PtyWS) Close() error { defer w.release(); return w.conn.Close() }
+// Close closes the connection. Calling it again, or after the terminal has
+// ended, does nothing.
+func (w *PtyWS) Close() error {
+	w.closed.Store(true)
+	if w.stop != nil {
+		w.stop()
+	}
+	var err error
+	w.once.Do(func() {
+		err = w.conn.Close()
+		w.release()
+	})
+	return err
+}

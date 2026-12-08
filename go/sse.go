@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // sseEvent is one parsed text/event-stream event.
@@ -65,27 +66,41 @@ func (s *sseReader) next() (sseEvent, error) {
 
 func (s *sseReader) close() error { return s.rc.Close() }
 
-// ExecStream iterates the events of a streamed command.
+// ExecStream iterates the events of a streamed command (Sandbox.ExecStream,
+// BackgroundCommand.Connect / ConnectFrom).
+//
+// The stream owns one HTTP response, and with it a connection of the pool
+// for long-running calls. It is released when the stream reaches its end
+// (Next returns false), when Close is called, and when the context the stream
+// was opened with is done — so defer Close, or cancel the context, on every
+// path that may stop reading early:
+//
+//	st, err := sb.ExecStream(ctx, argv, nil)
+//	if err != nil { … }
+//	defer st.Close()
+//
+// Close may be called more than once and from another goroutine than the one
+// in Next; after it Next returns false and Err returns nil.
 type ExecStream struct {
 	sse  *sseReader
 	err  error
 	done bool
+	// closed: the consumer called Close.
+	closed atomic.Bool
 	// sent: the stream belongs to a command the SDK started (sse/exec); a
 	// broken stream then means the command's outcome is unknown.
 	sent bool
-	// observe sees every event before the caller does.
-	observe func(ExecEvent)
 }
 
 // Next returns the next event; false when the stream ended (check Err).
 func (s *ExecStream) Next() (ExecEvent, bool) {
-	if s.done {
+	if s.done || s.closed.Load() {
 		return ExecEvent{}, false
 	}
 	for {
 		raw, err := s.sse.next()
 		if err != nil {
-			if err != io.EOF {
+			if err != io.EOF && !s.closed.Load() {
 				s.err = err
 				if s.sent {
 					s.err = transportError(err, true)
@@ -129,9 +144,6 @@ func (s *ExecStream) Next() (ExecEvent, bool) {
 		default:
 			continue
 		}
-		if s.observe != nil {
-			s.observe(ev)
-		}
 		return ev, true
 	}
 }
@@ -141,25 +153,30 @@ func (s *ExecStream) Next() (ExecEvent, bool) {
 // command reported its exit.
 func (s *ExecStream) Err() error { return s.err }
 
-// Close abandons the stream.
-func (s *ExecStream) Close() error { s.done = true; return s.sse.close() }
+// Close ends the stream and gives its connection back at once. It never kills
+// the command. Calling it again, or after the stream has ended, does nothing.
+func (s *ExecStream) Close() error { s.closed.Store(true); return s.sse.close() }
 
-// PtyStream iterates the events of a connected PTY (SSE).
+// PtyStream iterates the events of a connected PTY (SSE). Like ExecStream it
+// owns one HTTP response: it is released at the end of the stream, by Close
+// (idempotent; defer it) and when the context it was opened with is done.
+// After Close, Next returns false and Err returns nil.
 type PtyStream struct {
-	sse  *sseReader
-	err  error
-	done bool
+	sse    *sseReader
+	err    error
+	done   bool
+	closed atomic.Bool
 }
 
 // Next returns the next event; false when the stream ended (check Err).
 func (p *PtyStream) Next() (PtyEvent, bool) {
-	if p.done {
+	if p.done || p.closed.Load() {
 		return PtyEvent{}, false
 	}
 	for {
 		raw, err := p.sse.next()
 		if err != nil {
-			if err != io.EOF {
+			if err != io.EOF && !p.closed.Load() {
 				p.err = err
 			}
 			p.done = true
@@ -191,5 +208,9 @@ func (p *PtyStream) Next() (PtyEvent, bool) {
 	}
 }
 
-func (p *PtyStream) Err() error   { return p.err }
-func (p *PtyStream) Close() error { p.done = true; return p.sse.close() }
+// Err returns the transport error that ended the stream, if any.
+func (p *PtyStream) Err() error { return p.err }
+
+// Close ends the stream and gives its connection back at once; the terminal
+// keeps running. Calling it again does nothing.
+func (p *PtyStream) Close() error { p.closed.Store(true); return p.sse.close() }

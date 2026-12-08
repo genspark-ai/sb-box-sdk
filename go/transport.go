@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the SDK version sent in the User-Agent.
-const Version = "0.3.0"
+const Version = "0.3.1"
 
 const defaultBaseURL = "https://www.genspark.ai/api/sb-box/v1"
 
@@ -50,6 +50,10 @@ type requestSpec struct {
 	// (chunked transfer encoding).
 	rawStream bool
 	rawLen    int64
+	// idle is the silence bound of a long-lived stream: the longest the call
+	// may wait for the response headers, and then for the next bytes of the
+	// body (0 = none). It is not a deadline on the stream as a whole.
+	idle time.Duration
 }
 
 // readerOnly hides the concrete type of a streamed body, so net/http neither
@@ -396,6 +400,12 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		if timeout > 0 {
 			rctx, cancel = context.WithTimeout(ctx, timeout)
 		}
+		var idle *idleTimer
+		if spec.idle > 0 {
+			// Armed from here on: the wait for the response headers counts.
+			rctx, cancel = context.WithCancel(rctx)
+			idle = newIdleTimer(spec.idle, cancel)
+		}
 		var st sendState
 		if spec.sent {
 			rctx = st.attach(rctx)
@@ -407,9 +417,13 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 			return nil, err
 		}
 		resp, err := hc.Do(req)
+		idle.disarm()
 		if err != nil {
 			cancel()
 			release()
+			if idle.expired() {
+				return nil, idle.err()
+			}
 			lastErr = transportError(err, spec.sent && st.maybeSent(hc, err))
 			if ctx.Err() != nil || attempt+1 >= maxAttempts {
 				return nil, lastErr
@@ -420,7 +434,12 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			// Streaming bodies keep the per-request context alive via the response closer.
 			// The pool slot is held until the body is closed or read to its end.
-			resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() { cancel(); release() }}
+			body := &cancelOnClose{ReadCloser: resp.Body, cancel: func() { cancel(); release() }, idle: idle}
+			// A context that ends — the caller's, or the budget of the call —
+			// ends the stream even when nobody is reading it: net/http drops
+			// the connection, and the pool slot is given back here.
+			body.stop = context.AfterFunc(rctx, body.release)
+			resp.Body = body
 			return resp, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -467,25 +486,105 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 	}
 }
 
+// cancelOnClose is the body of every 2xx answer. It gives the request context
+// and the pool slot back when the body ends, breaks, is closed, or its context
+// is done — whichever comes first, and once. Close is idempotent and safe to
+// call while a Read is blocked; after it, Read yields nothing (0, io.EOF).
 type cancelOnClose struct {
 	io.ReadCloser
 	cancel func()
 	once   sync.Once
+	// stop unregisters the context watcher (context.AfterFunc).
+	stop   func() bool
+	closed atomic.Bool
+	// idle, when set, bounds each wait for bytes.
+	idle *idleTimer
+}
+
+// release gives back what the response holds, once. It is what the context
+// watcher runs.
+func (c *cancelOnClose) release() {
+	c.once.Do(func() {
+		c.idle.disarm()
+		c.cancel()
+	})
+}
+
+// finish is release for the reader's side (end of body, Close): the context
+// watcher is unregistered first.
+func (c *cancelOnClose) finish() {
+	if c.stop != nil {
+		c.stop()
+	}
+	c.release()
 }
 
 func (c *cancelOnClose) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, io.EOF
+	}
+	c.idle.arm()
 	n, err := c.ReadCloser.Read(p)
+	c.idle.disarm()
 	if err != nil {
 		// End of the body (or a broken one): nothing more will be read.
-		c.once.Do(c.cancel)
+		c.finish()
+		switch {
+		case c.closed.Load():
+			// Closed by the consumer while this read was waiting.
+			err = io.EOF
+		case err != io.EOF && c.idle.expired():
+			err = c.idle.err()
+		}
 	}
 	return n, err
 }
 
 func (c *cancelOnClose) Close() error {
+	c.closed.Store(true)
 	err := c.ReadCloser.Close()
-	c.once.Do(c.cancel)
+	c.finish()
 	return err
+}
+
+// idleTimer is the silence bound of a stream: armed while the call waits for
+// the response headers or for the next bytes of the body, it cancels the
+// request when a wait lasts longer than d. Time the consumer spends between
+// two reads does not count. A nil timer does nothing.
+type idleTimer struct {
+	d     time.Duration
+	t     *time.Timer
+	fired atomic.Bool
+}
+
+func newIdleTimer(d time.Duration, cancel func()) *idleTimer {
+	it := &idleTimer{d: d}
+	it.t = time.AfterFunc(d, func() {
+		it.fired.Store(true)
+		cancel()
+	})
+	return it
+}
+
+func (it *idleTimer) arm() {
+	if it != nil {
+		it.t.Reset(it.d)
+	}
+}
+
+func (it *idleTimer) disarm() {
+	if it != nil {
+		it.t.Stop()
+	}
+}
+
+func (it *idleTimer) expired() bool { return it != nil && it.fired.Load() }
+
+// err is the error of a stream that stayed silent for longer than its bound:
+// a *TransportError that wraps context.DeadlineExceeded, like every other
+// timeout of the SDK.
+func (it *idleTimer) err() error {
+	return &TransportError{Err: fmt.Errorf("the stream was silent for more than %s (WithRequestTimeout): %w", it.d, context.DeadlineExceeded)}
 }
 
 // call is doJSON with the options of one call applied to the request.

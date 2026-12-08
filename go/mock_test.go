@@ -45,6 +45,23 @@ type mockServer struct {
 	busy bool
 	// elsewhere is where /sandboxes/sbx-moved… redirects to.
 	elsewhere string
+	// finished lists, as "METHOD /path", the requests whose handler has
+	// returned: for a handler that holds its response open, that is when the
+	// client went away.
+	finished []string
+}
+
+// ended is how many handlers of "METHOD /path" have returned.
+func (m *mockServer) ended(key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, k := range m.finished {
+		if k == key {
+			n++
+		}
+	}
+	return n
 }
 
 // on installs (or, with a nil handler, removes) an answer for "METHOD /path".
@@ -101,6 +118,11 @@ func newMock(t *testing.T) *mockServer {
 		routes: map[string]func(http.ResponseWriter, *http.Request, []byte){}, elsewhere: "https://elsewhere.test"}
 	mux := http.NewServeMux()
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			m.mu.Lock()
+			m.finished = append(m.finished, r.Method+" "+r.URL.Path)
+			m.mu.Unlock()
+		}()
 		body, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
 		m.reqs = append(m.reqs, recordedReq{r.Method, r.URL.Path, r.URL.RawQuery, body, r.Header.Clone(), r.ContentLength, r.TransferEncoding})

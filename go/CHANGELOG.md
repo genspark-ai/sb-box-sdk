@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.1 — unreleased
+
+Streams that end when their consumer does, and a bound on a silent command or terminal stream
+([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)). Existing calls keep compiling.
+
+### Added
+- `WithRequestTimeout(d)` on `BackgroundCommand.Connect`, `ConnectFrom` and `Result` and on
+  `PtySession.Connect` (a trailing `...CallOption`). On these long-lived streams it is a
+  **silence bound**: the longest wait for the response headers, and then for the next bytes,
+  without receiving any — not the life of the stream. A stream that keeps delivering runs as
+  long as the command does, and the time the consumer takes between two events does not count.
+  When it is exceeded the call (or `Next`, with `Err`) fails with a plain `*TransportError`
+  wrapping `context.DeadlineExceeded`, and the response is closed. `Result` bounds its
+  follow-up wait for the exit status with the same duration. Not given: no bound, as before.
+  It is never sent to the server. `ExecStream` keeps its own meaning (the budget of the whole
+  stream) and its own error (`*ResultUnknownError`).
+
+### Fixed
+- **A context that ends releases the stream even when nobody reads it.** An `ExecStream`, a
+  command or terminal `Connect` stream, or a `Files.ReadStream` body that was neither read to
+  its end nor closed kept its slot of the long-running pool after its context was cancelled or
+  its budget ran out (the connection itself was dropped): enough of them and every later
+  long call failed with `*PoolTimeoutError`. The slot is now given back as soon as the context
+  is done. `defer stream.Close()` remains the way to release a stream you stop reading.
+- **The WebSocket terminal ends with its context.** `Pty.ConnectWS` used the context for the
+  handshake only: cancelling it afterwards left the socket and its pool slot open until
+  `Close`. Cancelling it now closes the terminal, like every other stream. The socket is also
+  closed when the terminal exits (it was left open until `Close`), and `PtyWS.Close` can be
+  called more than once (the second call returned an error).
+- **`Result` closes the stream however it returns**, a panic in `OnStdout` / `OnStderr`
+  included (the stream stayed open).
+- **`Close` while a `Next` is waiting ends the iteration without an error**: `Next` returns
+  false and `Err` is nil (it was the error of the interrupted read, and the two calls raced on
+  the stream's state). `Close` is safe to call from another goroutine, on every stream type.
+  After `Close`, `Next` returns false; a `Files.ReadStream` body returns `io.EOF` (it returned
+  net/http's "read on closed response body").
+- **Reading a `Connect` / `ConnectFrom` stream no longer keeps the output.** Before: every
+  chunk was also appended to the handle, so `Stdout()` / `Stderr()` grew for as long as the
+  stream was read, and `Result` returned everything the handle had ever seen (a `Connect`
+  followed by a `Result` returned the output twice). Now: the stream hands each chunk to the
+  consumer and keeps nothing; `Result` returns what it read itself, and `Stdout()` /
+  `Stderr()` hold what the last `Result` collected — replaced by the next one, kept when a
+  `Result` fails part-way, `""` before any.
+
+### Behaviour to be aware of
+- `Connect`, `ConnectFrom`, `Result` and `PtySession.Connect` gained a variadic
+  `...CallOption` parameter. Calls compile unchanged; code that stores these methods in a
+  typed func value, or matches them with its own interface, needs the new signature.
+- In Go a stream sends its request when it is opened (`Connect` returns the `*NotFoundError`
+  of a missing stream itself), so a stream that is never read has still made one request:
+  close it.
+
 ## 0.3.0 — 2026-12-08
 
 What a server-side integrator — a service that calls the API on behalf of its users — still
