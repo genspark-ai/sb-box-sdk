@@ -17,7 +17,8 @@ backend code.
 
 ```
 client = Client(api_key=None, base_url=None, timeout=60, retries=3, user_agent_suffix=None,
-                default_headers=None, auth=None, limits=None, long_limits=None, pool_timeout=15)
+                default_headers=None, auth=None, limits=None, long_limits=None, pool_timeout=15,
+                connect_timeout=10)
 client.regions()                       -> Regions
 client.limits()                        -> Limits
 client.usage(days=30)                  -> Usage
@@ -30,6 +31,7 @@ client.sandboxes.create(template="base"|None, template_id=None, timeout=None, on
 client.sandboxes.list(state=None) -> [SandboxSummary]      # state: str | list[str]
 client.sandboxes.shared() -> [Sandbox]
 client.sandboxes.get(id) -> Sandbox                          # also client.sandboxes.connect(id) alias
+client.sandboxes.ref(id) -> Sandbox                          # 0.3: same handle, no request, record absent until refresh()
 client.sandboxes.kill(id) / freeze(id, wait=True) / resume(id, timeout=None) / rollback(id, version=0, timeout=None)
 client.sandboxes.clone(id, version=0, metadata=None) -> Sandbox
 client.sandboxes.set_timeout(id, seconds) / reset(id) / metrics(id, start=None, end=None)
@@ -58,6 +60,17 @@ Sandbox (handle bound to the client; refreshable):
       Pty: .input(bytes|str) .resize(rows, cols) .kill() .connect() -> iterator of PtyEvent(data | exit_code)
   (WebSocket PTY: TypeScript, Go and Rust (`ws` feature) ship `pty.connectWs()`; Python documents the frame protocol and
    leaves it to the caller — no extra dependency in 0.1.)
+
+0.3 additions (API.md, "Rules added in 0.3" is the normative text):
+  client.sandboxes.<lifecycle call>(id, ...)   # by-id forms take every option of the handle methods
+  .commands.ref(exec_id, pid=None) -> BackgroundCommand ; .pty.ref(exec_id, pid=None) -> Pty      # no request
+  request_timeout=   on create freeze resume rollback clone reset migrate grow_disk
+                        exec exec_stream run_code commands.start pty.open templates.build
+  wait_on_busy=True  on reset clone migrate          # False: the 503 comes back at once
+  extra_body= extra_query=   on the calls above, set_timeout and grant ; extra_query= on the two list() calls
+  set_timeout(seconds: number) ; resume/rollback/create(timeout: number)     # sent as given, fractions included
+  sandboxes.list() / templates.list() -> list with .has_more and .raw ; metrics() -> list with .raw
+  SbBoxError: .status .headers (case-insensitive) .body (raw text)
 ```
 
 Per-language spelling of the 0.2 client options and additions (same behaviour everywhere):
@@ -78,21 +91,42 @@ Per-language spelling of the 0.2 client options and additions (same behaviour ev
 | GitHub job token | `github_actions_token(audience)` | `githubActionsToken(audience)` | `GitHubActionsToken(ctx, audience)` | `github_actions_token(audience)` |
 | new errors | `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError` | same names | `*PoolTimeoutError`, `*ResultUnknownError`, `*IncompleteWriteError` | `Error::PoolTimeout`, `ResultUnknown`, `IncompleteWrite` |
 
+Per-language spelling of the 0.3 additions (same behaviour everywhere; `API.md`, "Rules added in 0.3"):
+
+| | Python | TypeScript | Go | Rust |
+|---|---|---|---|---|
+| sandbox handle by id | `sandboxes.ref(id)` | `sandboxes.ref(id)` | `Sandboxes.Ref(id)` | `sandboxes().attach(id)` (`ref` is a keyword) |
+| command / PTY handle by exec id | `commands.ref(exec_id, pid=None)`, `pty.ref(exec_id, pid=None)` | `commands.ref(execId, pid?)`, `pty.ref(execId, pid?)` | `Commands.Attach(execID, pid)`, `Pty.Attach(execID, pid)` (already there; `pid` 0 = not known) | `commands().attach(exec_id, pid)`, `pty().attach(exec_id, pid)` (`Option`) |
+| state of an unfetched handle | `None` | `'unknown'` | `""` | `""` |
+| per-call budget | `request_timeout=` | `requestTimeout` | `WithRequestTimeout(d)` on every listed call | `.with_request_timeout(d)` on every listed call |
+| connect timeout (10 s) | `Client(connect_timeout=)` | — (`fetch` has no connect phase) | `WithConnectTimeout(d)` | `connect_timeout(d)` |
+| no wait on 503 | `wait_on_busy=False` | `waitOnBusy: false` | `WithWaitOnBusy(false)` | `.with_wait_on_busy(false)` |
+| extra fields | `extra_body=`, `extra_query=` | `extraBody`, `extraQuery` | `WithExtraBody(map)`, `WithExtraQuery(map)` | `.with_extra_body(value)`, `.with_extra_query(pairs)` |
+| fractional lifetime | `set_timeout(1.5)`, `resume(timeout=1.5)` | `setTimeout(1.5)`, `resume({timeout: 1.5})` | `WithLifetime(seconds float64)` (the `int` parameters stay) | `.with_lifetime(secs: f64)` (the `u64` parameters stay) |
+| list envelope | `ListResult` (a `list`): `.has_more`, `.raw` | the array, with `hasMore` and `raw` as non-enumerable properties | `ListPage` → `Page[T]{Items, HasMore, Raw}`; `List` unchanged | `list_page` → `Page<T>{items, has_more, raw}`; `list` unchanged |
+| metrics raw | `metrics().raw` | `metrics().raw` (same way) | `MetricsPage` | `metrics_page` |
+| the answer on an error | `err.status`, `err.headers`, `err.body` | `err.status`, `err.headers` (`Headers`), `err.body` | `APIError.Status`, `.Header` (`http.Header`), `.Body` | `ApiErrorBody.status`, `.headers` (`HeaderMap`), `.body` |
+
 A caller that supplies its own transport owns connection pooling for it: the SDK applies no
 limit to it by default, in every language. An explicit limit next to it is applied where the
 SDK keeps the count itself (TypeScript, Go, Rust) and refused where the limit lives in the
 transport (Python).
 
 Errors: see `API.md` table — one base class `SbBoxError` with `status`, `code`, `message`, `detail`
-(raw parsed body), `retry_after`, `request_id` (the `x-request-id` header when present).
+(the parsed body), `retry_after`, `request_id` (the `x-request-id` header when present), and for
+an error raised for an HTTP response the response's `headers` (case-insensitive) and raw `body` text.
 
 Behaviour rules (all three):
 - Key resolution: argument → `SBBOX_API_KEY` → `GSK_API_KEY`; missing key raises at client construction
   with a message that names both variables. Base URL: argument → `SBBOX_BASE_URL` → production.
 - `User-Agent: sbbox-python-sdk/0.1.0 (+https://www.genspark.ai/sb-box/docs)` etc.
 - Timeouts: per-request default 60 s; `exec`/`run_code` requests use `timeout + 30 s`; `create`/`clone`/
-  `resume` use 120 s; `wait` calls use their own deadline.
-- Retries exactly as in `API.md`; never retry non-idempotent calls.
+  `resume` use 120 s; `wait` calls use their own deadline. Each of these is a default a per-call
+  `request_timeout` replaces. Connecting has its own bound (`connect_timeout`, 10 s) that no budget widens.
+- Retries exactly as in `API.md`; never retry non-idempotent calls. `retries=0` repeats nothing, the
+  `503` + `Retry-After` wait included; `wait_on_busy=False` turns that wait off for one call.
+- Only `2xx` is a result; redirects are not followed by the SDK's own transport.
+- A handle made from an id sends nothing until it is used.
 - Two connection pools (short calls / long-running calls) and a bounded pool wait — see `API.md`,
   "Connections". Errors: `PoolTimeoutError`, `ResultUnknownError`, `IncompleteWriteError`.
 - Redact `gsk-[A-Za-z0-9._-]+` in every error message and log line.
@@ -104,6 +138,14 @@ create/get/list/kill, freeze 200 + 202-then-poll, resume, rollback, clone 503 Re
 (non-zero exit) + 408, sse/exec event parsing, run-code (results + error), files write/read/list
 (bytes round-trip), commands start/input/wait, templates build + wait_ready (building → ready; →
 error raises), limits/usage/regions, every error class mapping, redaction of the key in errors.
+For the 0.3 rules, asserted on the requests the mock received: a `ref` handle (sandbox, command, PTY)
+sends no request when built and no `GET /sandboxes/{id}` when used; the budget of every listed call,
+default and overridden, and a connect timeout that does not move; one request and an immediate `503`
+with `wait_on_busy=False` and with `retries=0`; `extra_body` / `extra_query` merged on every listed
+call, the caller's key winning, no body where there was none; the bytes of a lifetime (`300`, `1.5`);
+list results that still compare equal to a plain list and carry `has_more` / `raw`; `status`,
+`headers`, `body` on errors of plain and streamed calls; a `3xx` raised; `NotFoundError` from a
+missing stream; `from_seq=0` in the query; no file after a failed download.
 
 Smoke (manual, against a real environment): `examples/smoke.*` reads `SBBOX_API_KEY` / `SBBOX_BASE_URL`,
 creates from `base`, runs `echo`, writes/reads a file, `run_code("1+1")`, freezes (wait), resumes, kills.
