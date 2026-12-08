@@ -929,7 +929,7 @@ describe('commands: callbacks and results', () => {
     expect(last().path.endsWith('/commands/bg-1/wait')).toBe(true)
     const again = await s.commands.start('job')
     for await (const _e of again.connect()) { /* drain */ }
-    expect(again.stdout).toBe('bg\n') // connect() alone accumulates too
+    expect(again.stdout).toBe('') // 0.3.1: connect() alone keeps nothing; result() collects
     await again.result({ fromSeq: 2 })
     expect(mock.state.connectFromSeq).toBe('2')
   })

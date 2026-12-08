@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.3.1 — unreleased
+
+Streams ([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)). The requests a 0.3.0
+caller sends are unchanged.
+
+### Fixed
+- **Ending a stream while it is waiting for data.** `return()` on the iterator of
+  `execStream()`, a command's `connect()`, a terminal's `connect()` or `files.readStream()`,
+  called while a `next()` was still waiting for the server, did not end anything until the next
+  byte arrived: on a silent stream the response, its connection and its slot in `longLimits`
+  were held for as long as the silence lasted. Now the read is aborted, the response is closed
+  and the slot is given back before `return()` resolves, and the waiting `next()` resolves as
+  done (not as an error). Leaving a `for await` by `break` or by a throw, `return()` between
+  reads, a callback that throws in `exec(cmd, { onStdout })` / `result({ onStdout })` and a
+  failing destination in `files.download` already closed the response at once in 0.3.0 and
+  still do; they are now covered by tests that watch the connection on the server side.
+- **Iterating `connect()` no longer keeps the output on the handle** (behaviour change).
+  Before: every `stdout` / `stderr` chunk a `connect()` iteration yielded was also appended to
+  `BackgroundCommand.stdout` / `.stderr`, so a long-running command grew the handle without
+  bound and a consumer that kept its own copy held the output twice; `result()` returned (and
+  left on the handle) everything any earlier `connect()` or `result()` on that handle had seen
+  plus its own. After: `connect()` hands each chunk to the consumer and keeps nothing —
+  `stdout` / `stderr` stay `''` after a plain iteration. `result()` is the call that collects:
+  it returns the stdout / stderr of that call and leaves exactly that on the handle (a second
+  `result()` replaces it, it does not append; one that fails part-way leaves what it had
+  collected).
+- `pty.connectWs`: a handler that throws now closes the socket (it stayed open), and the
+  failure is passed to `onError` as `handler failed: …` when there is one; opening that fails
+  closes the socket too. `PtyWebSocket.close()` may be called twice.
+
+### Added
+- **`close()` on every stream.** `execStream()`, a command's `connect()`, a terminal's
+  `connect()` and `files.readStream()` return an `SbBoxStream<T>`: the async generator they
+  returned before (`for await`, `next()`, `return()`, `throw()`), plus `close()` — end the
+  stream now and release its connection, at any time, also while a read is waiting. Closing
+  twice is harmless; after a close, iteration yields nothing; closing a stream that was never
+  read sends no request. Where the runtime has `Symbol.asyncDispose` the stream also works
+  with `await using`.
+- **A silence bound on command and terminal streams**: `requestTimeout` on
+  `command.connect({ requestTimeout })`, `command.result({ requestTimeout })` and
+  `pty.connect({ requestTimeout })`. It is the longest the stream may go without receiving a
+  byte, the wait for the response included — not the life of the stream: one that keeps
+  delivering runs as long as the command does. Past it the call throws `SbBoxConnectionError`
+  (the plain transport error; `execStream` keeps its `ResultUnknownError`) and the response is
+  closed. `result({ requestTimeout })` bounds its follow-up `wait` request with the same
+  number. Not given: as before (no bound on the stream). Never sent to the server.
+- New exported types: `SbBoxStream`, `PtyConnectOptions`.
+
 ## 0.3.0 — 2026-12-08
 
 Additive, except for the list under "Fixed": a caller that uses none of the new options sends
