@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-08
 
 For services that drive many sandboxes from one process, plus guide parity
 ([#1](https://github.com/genspark-ai/sb-box-sdk/issues/1)).
