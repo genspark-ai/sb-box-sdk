@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — unreleased
+## 0.4.0 — 2026-12-08
 
 0.4.0 (the 0.3 rules): what `API.md` calls "Rules added in 0.3", in this crate — which is one
 minor ahead of the other SDKs. What a server-side integrator, a service that calls the API on

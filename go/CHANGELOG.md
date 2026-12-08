@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-08
 
 What a server-side integrator — a service that calls the API on behalf of its users — still
 needed to use the SDK for every call
