@@ -272,6 +272,54 @@ error object holds redacted text (Go's `Message` and `Detail` fields included).
 7. `retries=0` also turns off the `503` + `Retry-After` wait.
 8. Python: the package ships `py.typed`.
 
+## Rules added in 0.3.1 (the same in every SDK)
+
+### A stream ends when its consumer does
+
+Every streamed answer the SDK hands out — `exec_stream`, a command's `connect()` / `result()`, a
+PTY `connect`, `files.read_stream` — owns one HTTP response. **Leaving the iteration for any
+reason closes that response at once**: reaching the end, `break`, an error raised in the
+consumer's loop or callback, a cancelled task / context, dropping the stream object where the
+language has deterministic destruction. The connection goes back to the pool (or is closed)
+before control returns to the caller; it never waits for garbage collection. A stream object
+also exposes an explicit close (`close()` / `aclose()` / `Close()` / drop) and, where the
+language has them, works as a context manager / `using` / `defer`-friendly value. Closing twice
+is harmless. After a close, further iteration yields nothing.
+
+Where a language gives an iterator no hook when a bare loop is left (`for` / `async for` in
+Python left by `break`, `return` or an exception in the loop body), the **scoped form** carries
+the guarantee — `with` / `async with`, or an explicit close — and the SDK's own loops do
+(`exec` with callbacks, `result()`, `download`: closed before the call returns or raises, also
+when a callback or a local write fails). A bare loop there closes when the stream object is
+released. A close issued while a read is pending ends the iteration without an error. Where the
+request goes out at the first read (Python, TypeScript), closing a stream that was never read
+sends no request; where the call that returns the stream sends it (Go; Rust once the call is
+awaited), there is nothing to withhold and closing it closes the connection.
+
+### A silence bound on command and PTY streams
+
+`request_timeout` is also accepted by a command's `connect()` and `result()` and by a PTY
+`connect`. On these long-lived streams it is a **silence bound**: the longest the stream may go
+without receiving a byte (it also bounds the wait for the response headers), not the life of the
+stream — a stream that keeps delivering runs as long as the command does. When it is exceeded the call fails with the
+language's timeout / transport error, and the response is closed. Not given: what it was (no
+bound of its own). It is never sent to the server.
+On expiry a command or PTY stream fails with the language's plain transport / timeout error
+(`exec_stream` keeps its own "result unknown": the command may have run). `result(request_timeout)`
+bounds the follow-up `wait` request with the same number as well as the stream.
+
+### Iterating a command stream does not keep its output
+
+`connect()` hands each chunk to the consumer and keeps nothing: iterating it does **not**
+accumulate stdout / stderr on the command handle, so a long-running command costs no memory
+beyond the chunk in hand. `result()` is the call that collects: it returns the whole stdout and
+stderr (and the exit code) in its result, and — where the handle has `stdout` / `stderr` fields
+— leaves them holding what it collected, as before. A handle's `stdout` / `stderr` are
+therefore empty after a plain `connect()` iteration (0.3.0 filled them; listed under "Fixed"
+in each changelog as a behaviour change).
+A second `result()` replaces what the handle holds (it does not append); a `result()` that fails
+part-way leaves what it had collected.
+
 ## Endpoints
 
 ### Account

@@ -71,6 +71,13 @@ Sandbox (handle bound to the client; refreshable):
   set_timeout(seconds: number) ; resume/rollback/create(timeout: number)     # sent as given, fractions included
   sandboxes.list() / templates.list() -> list with .has_more and .raw ; metrics() -> list with .raw
   SbBoxError: .status .headers (case-insensitive) .body (raw text)
+
+0.3.1 additions (API.md, "Rules added in 0.3.1"):
+  exec_stream / connect / files.read_stream -> a stream object: iterable as before, plus close and the
+      language's scoped form (Python `Stream` / `AsyncStream`: `close()` / `aclose()`, `with` / `async with`)
+  BackgroundCommand.connect(from_seq=None, request_timeout=None) ; .result(..., request_timeout=None)
+  Pty.connect(request_timeout=None)                  # request_timeout here = the longest silence
+  connect() keeps no output on the handle ; result() collects and sets .stdout / .stderr
 ```
 
 Per-language spelling of the 0.2 client options and additions (same behaviour everywhere):
