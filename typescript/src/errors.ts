@@ -1,9 +1,6 @@
-const KEY_RE = /gsk-[A-Za-z0-9._-]+/g
+import { redact, redactDeep, redactHeaders, safeCause } from './redact.js'
 
-/** Replace any API key that leaked into a string. */
-export function redact(text: string): string {
-  return text.replace(KEY_RE, 'gsk-REDACTED')
-}
+export { redact, redactDeep }
 
 export interface SbBoxErrorInit {
   status: number
@@ -12,26 +9,58 @@ export interface SbBoxErrorInit {
   detail?: unknown
   retryAfter?: number
   requestId?: string
+  /** The response's headers, for an error raised for an HTTP response. */
+  headers?: Headers
+  /** The response body as text, as received. */
+  body?: string
+  /**
+   * Credentials the request itself carried (an API key not of the `gsk-` form, the OIDC token
+   * of a keyless exchange): replaced by `[redacted]` in everything the error exposes, each
+   * looked for as a literal when it is 8 characters or longer. Not kept on the error.
+   */
+  secrets?: readonly (string | undefined)[]
 }
 
-/** Base class of every error raised by the SDK. */
+/**
+ * Base class of every error raised by the SDK. Everything it exposes of a response — `message`,
+ * `code`, `detail` (every string inside it), `body`, the values of `headers`, `requestId` — went
+ * through `redact` when the error was built: a `gsk-…` token is `gsk-REDACTED`, any other
+ * credential the request carried (8 characters or longer) is `[redacted]`; JSON object keys are
+ * left alone. A response that echoes no credential is carried byte for byte.
+ */
 export class SbBoxError extends Error {
+  /** The HTTP status; 0 for an error that was not raised for a response. */
   readonly status: number
   readonly code?: string
-  /** Parsed response body (or the raw text when it was not JSON). */
+  /** Parsed response body (or the text when it was not JSON), redacted like `body`. */
   readonly detail: unknown
+  /**
+   * All headers of the response this error was raised for (lookups ignore case:
+   * `err.headers.get('location')`); empty for an error that was not raised for a response
+   * (transport failures, client-side waits and checks).
+   */
+  readonly headers: Headers
+  /**
+   * The response body as text, JSON or not: exactly as received, except that a credential in
+   * it is redacted. `''` when there was none or the error was not raised for a response.
+   * `detail` is the parsed form.
+   */
+  readonly body: string
   /** Seconds from a `Retry-After` header, when the server sent one. */
   readonly retryAfter?: number
   readonly requestId?: string
 
   constructor(init: SbBoxErrorInit) {
-    super(redact(init.message))
+    const secrets = init.secrets
+    super(redact(init.message, secrets))
     this.name = new.target.name
     this.status = init.status
-    this.code = init.code
-    this.detail = init.detail
+    this.code = init.code === undefined ? undefined : redact(init.code, secrets)
+    this.detail = redactDeep(init.detail, secrets)
     this.retryAfter = init.retryAfter
-    this.requestId = init.requestId
+    this.requestId = init.requestId === undefined ? undefined : redact(init.requestId, secrets)
+    this.headers = init.headers ? redactHeaders(init.headers, secrets) : new Headers()
+    this.body = redact(init.body ?? '', secrets)
   }
 
   /** A named field from the error body (`plan`, `limit`, `balance`, `recovery`, …). */
@@ -87,9 +116,9 @@ export class ServerError extends SbBoxError {}
 export class InterpreterStartFailedError extends ServerError {}
 /** Network failure or request timeout before any HTTP status was received. */
 export class SbBoxConnectionError extends SbBoxError {
-  constructor(message: string, cause?: unknown) {
-    super({ status: 0, message })
-    if (cause !== undefined) (this as { cause?: unknown }).cause = cause
+  constructor(message: string, cause?: unknown, secrets?: readonly (string | undefined)[]) {
+    super({ status: 0, message, secrets })
+    if (cause !== undefined) (this as { cause?: unknown }).cause = safeCause(cause, secrets)
   }
 }
 /**
@@ -122,7 +151,7 @@ export class TemplateBuildError extends SbBoxError {
   constructor(templateId: string, buildError?: string, detail?: unknown) {
     super({ status: 0, message: `template ${templateId} build failed: ${buildError ?? 'unknown error'}`, detail })
     this.templateId = templateId
-    this.buildError = buildError
+    this.buildError = buildError === undefined ? undefined : redact(buildError)
   }
 }
 /** A `wait` helper ran past its deadline. */
@@ -165,14 +194,20 @@ export function describeBody(body: unknown, fallback: string): { code?: string; 
   return { code: typeof code === 'string' ? code : undefined, message: fallback }
 }
 
-/** Map an HTTP failure to the SDK error class from the contract table. */
-export function errorFromResponse(status: number, body: unknown, headers: Headers): SbBoxError {
+/**
+ * Map an HTTP failure to the SDK error class from the contract table. `body` is the parsed
+ * body (the error's `detail`); `text` is the body as received (the error's `body`). A `3xx` and
+ * any `4xx` without a class of its own is the base `SbBoxError`. `secrets` are credentials to
+ * redact next to `gsk-…` tokens.
+ */
+export function errorFromResponse(status: number, body: unknown, headers: Headers, text = '', secrets?: readonly (string | undefined)[]): SbBoxError {
   const { code, message } = describeBody(body, `HTTP ${status}`)
   const ra = headers.get('retry-after')
   const retryAfter = ra != null && ra !== '' && !Number.isNaN(Number(ra)) ? Number(ra) : undefined
   const init: SbBoxErrorInit = {
     status, code, message, detail: body, retryAfter,
     requestId: headers.get('x-request-id') ?? undefined,
+    headers, body: text, secrets,
   }
   switch (status) {
     case 400: case 422: return new ValidationError(init)

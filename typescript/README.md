@@ -31,7 +31,18 @@ await sandbox.resume()           // back in about a second, processes intact
 await sandbox.kill()
 ```
 
-Reconnect to an existing sandbox with `await sbbox.sandboxes.get(id)`.
+Reconnect to an existing sandbox with `await sbbox.sandboxes.get(id)` (one request: the handle
+comes with the record), or with `sbbox.sandboxes.ref(id)` — synchronous, no request:
+
+```ts
+const sandbox = sbbox.sandboxes.ref('sbx-…')        // nothing is sent; the id is not checked
+await sandbox.exec('make test')                     // an unknown or killed id: NotFoundError here
+sandbox.state                                       // 'unknown' until you ask
+await sandbox.refresh()                             // GET the record: state, templateId, portUrl(), …
+
+const cmd = sandbox.commands.ref(execId)            // a command started earlier, by its exec id
+for await (const ev of cmd.connect({ fromSeq: 0 })) { /* … */ }
+```
 
 ## Configuration
 
@@ -40,15 +51,26 @@ Reconnect to an existing sandbox with `await sbbox.sandboxes.get(id)`.
 | `apiKey` | `SBBOX_API_KEY` (or `GSK_API_KEY`) | — (required, unless the client is made with `SbBox.fromOidc`) |
 | `baseUrl` | `SBBOX_BASE_URL` | `https://www.genspark.ai/api/sb-box/v1` |
 | `timeout` | | 60 s per request |
-| `retries` | | 3 retries (after the first attempt) for reads and idempotent lifecycle calls on 502/503/504 and connection errors; `0` disables. `create`, `exec`, `runCode`, file writes never retry |
+| `retries` | | 3 retries (after the first attempt) for reads and idempotent lifecycle calls on 502/503/504 and connection errors. `0` repeats nothing at all: no retry, and no wait on `503` + `Retry-After` in `clone` / `reset` / `migrate` — every call sends exactly one request. `create`, `exec`, `runCode`, file writes never retry |
 | `defaultHeaders` | | added to every request (not `X-Api-Key` / `User-Agent`) |
 | `onRequest` | | `(req: { method, url, headers }) => void \| Promise<void>` — runs before every request (and every retry), e.g. to sign it or refresh a credential |
 | `limits`, `longLimits` | | `{ maxConnections }`: 100 short calls and 200 long-running calls in flight at once |
 | `poolTimeout` | | 15 s to get a free slot, then `PoolTimeoutError`; `null` waits without limit |
 | `fetch`, `longFetch` | | your own `fetch` (proxy, custom agent); `longFetch` carries the long-running calls and defaults to `fetch` |
-| `requestTimeout` (per call) | | `create / resume / rollback / clone / reset / migrate ({ requestTimeout })`: 120 s |
+| `requestTimeout` (per call) | | seconds one request of the call may take; never sent to the server. 120 s on `create`, `freeze`, `resume`, `rollback`, `clone`, `reset`, `migrate`, `growDisk` (handle methods and the `sbbox.sandboxes.<call>(id, …)` forms), `commands.start`, `pty.open`, `templates.build`; the command's `timeout` + 30 s on `exec`, `execStream`, `runCode` |
+| `waitOnBusy` (per call) | | `clone / reset / migrate ({ waitOnBusy: false })`: do not wait out `503` + `Retry-After`; the first `503` is thrown at once (`ServerError`, `retryAfter`) |
+| `extraBody`, `extraQuery` (per call) | | fields the SDK does not model yet — see "Pass-through" |
 
-Create a key in the Genspark console. All lifetimes in this SDK are **seconds**.
+Create a key in the Genspark console. All lifetimes in this SDK are **seconds**, sent as given
+(`setTimeout(1.5)` sends `1.5`).
+
+There is no connect-timeout setting: `fetch` has no separate connect phase, so the budget of a
+call (`timeout`, `requestTimeout`) is the only bound, connecting included. To bound connecting
+on its own, pass a `fetch` whose dispatcher / agent does.
+
+Redirects are never followed (requests go out with `redirect: 'manual'`, so the API key stays
+on the API's origin): only `2xx` is a result, and a `3xx` is thrown as an `SbBoxError` whose
+`headers` carry `Location`.
 
 ## Keyless access from CI (OIDC)
 
@@ -98,16 +120,17 @@ the key is left out of `JSON.stringify` and `console.log` output.
 
 - `sbbox.regions()`, `sbbox.limits()`, `sbbox.usage(days)`
 - `sbbox.templates` — `build()`, `waitReady()`, `list()`, `shared()`, `get()`, `delete()`, `grant()`, `grants()`, `revoke()`
-- `sbbox.sandboxes` — `create({ template, timeout, onTimeout, metadata, envVars, network, region })`, `list(state)`, `shared()`, `get()`, plus id-based `kill/freeze/resume/rollback/clone/setTimeout/reset/growDisk/migrate/metrics`
+- `sbbox.sandboxes` — `create({ template, timeout, onTimeout, metadata, envVars, network, region })`, `list(state)`, `shared()`, `get(id)`, `ref(id)` (a handle without a request), plus id-based `kill/freeze/resume/rollback/clone/setTimeout/reset/growDisk/migrate/metrics`, which take every option of the handle methods
 - `Sandbox` handle
   - `exec(command, { cwd, envVars, user, timeout })` → `{ stdout, stderr, exitCode }` (non-zero exit is **not** an error)
   - `exec(command, { onStdout, onStderr })` streams the output to callbacks (sync or async) and still returns the full result
   - `execStream(command)` → `for await (const ev of …)` with `stdout` / `stderr` / `exit` / `error` events
   - `runCode(code, { language, contextId, timeout, images })` → rich results (text, html, png, …)
   - `commands.start()` → background process with `input()`, `connect()`, `wait()`, `kill()`; `result({ onStdout, onStderr })` follows it to its end → `{ stdout, stderr, exitCode }`
+  - `commands.ref(execId, pid?)` / `pty.ref(execId, pid?)` → the same handles for a command / terminal that is already running, without a request. `kill()` on a command handle without a pid looks the pid up first (one `GET …/commands`); `connect()` on a stream that does not exist throws `NotFoundError`
   - `files.write(path, bytes | string | Blob | ReadableStream | Readable | iterable of chunks, { size })`, `files.writeMany({ path: data })`, `files.read(path)`, `files.readText(path)`, `files.readStream(path)` → chunks, `files.download(path, dest)`, `files.list(path)`
-  - `pty.open()` (SSE output) and `pty.connectWs()` (WebSocket; needs Node 22+ or `npm i ws`)
-  - `freeze({ wait })`, `resume()`, `rollback({ version })`, `clone()`, `reset()`, `setTimeout(seconds)`, `metrics()`
+  - `pty.open({ command, rows, cols, cwd, envVars })` (SSE output) and `pty.connectWs()` (WebSocket; needs Node 22+ or `npm i ws`)
+  - `freeze({ wait })` (an "already frozen" answer is followed by one read of the record), `resume()`, `rollback({ version })`, `clone()`, `reset()`, `setTimeout(seconds)`, `metrics()`
   - `growDisk(diskSizeGB, { apply })` → `ResourceUpdate { applied, pending, done }`; `migrate({ templateId } | { template })` → `Migration { changed }` (keeps the disk, cold boot)
   - `portUrl(port)` — public URL of a service listening inside the sandbox
   - `grant(userId, { perm })` / `grants()` / `revoke(userId)` to share with teammates
@@ -129,10 +152,54 @@ const tpl = await sbbox.templates.waitReady(templateId)          // throws Templ
 const sb = await sbbox.sandboxes.create({ templateId: tpl.id })
 ```
 
+## Lists
+
+`sandboxes.list()` and `templates.list()` return a plain array of rows that also carries the
+answer's envelope as two non-enumerable properties: `hasMore` (`false` when the answer has
+none) and `raw` (the decoded answer as received). `metrics()` carries `raw` the same way.
+Length, indexing, iteration, `JSON.stringify` and equality are those of the array.
+
+```ts
+const rows = await sbbox.sandboxes.list('running', { extraQuery: { limit: 100 } })
+console.log(rows.length, rows.hasMore, rows.raw)
+```
+
+## Pass-through: fields the SDK does not model yet
+
+`extraBody` (top-level JSON fields) and `extraQuery` (query parameters) are accepted by
+`create`, `freeze`, `resume`, `rollback`, `clone`, `reset`, `migrate`, `growDisk`, `setTimeout`,
+`exec`, `execStream`, `runCode`, `commands.start`, `pty.open`, `templates.build` and `grant`,
+on the handle methods and the by-id forms; the two `list()` calls accept `extraQuery`.
+
+```ts
+await sbbox.sandboxes.create({ template: 'base', extraBody: { someNewField: { a: 1 } }, extraQuery: { preview: true } })
+await sandbox.setTimeout(600, { extraBody: { someNewField: 'x' } })
+```
+
+The body is `{ ...what the SDK builds, ...extraBody }`: a shallow merge in which your key wins,
+whole value; nothing in it is validated or dropped, and `null` is sent as JSON `null`. A call
+that sends no body (`freeze`, `reset`) still sends none unless `extraBody` has keys. Query
+values are sent as text (`true` / `false` for booleans); `null` / `undefined` leaves the
+parameter out, your key winning over one the SDK sets. Neither changes the budget or the
+retries of the call.
+
 ## Errors
 
-Every failure is an `SbBoxError` with `status`, `code`, `message`, `detail` (raw body) and
-`retryAfter`. Catch the subclass you care about:
+Every failure is an `SbBoxError` with `status`, `code`, `message`, `detail` (the parsed body),
+`retryAfter` and `requestId`. An error raised for an HTTP response — on plain calls, streams,
+file transfers and the keyless exchange — also has `headers` (the response's `Headers`;
+`err.headers.get('retry-after')`) and `body` (the response body as text, exactly as received).
+Redaction covers everything an error exposes: `message`, `code`, `detail` (every string inside
+it), `body`, the values of `headers`, `requestId`, and so `String(err)`, `util.inspect(err)`,
+`JSON.stringify(err)` and `err.stack`. A `gsk-…` token reads `gsk-REDACTED`; any other credential
+the request itself carried — an API key not of the `gsk-` form, the OIDC token of a keyless
+exchange — reads `[redacted]` (it is looked for as a literal, and only when it is 8 characters
+or longer). JSON object keys are left alone. A response that echoes no credential is carried
+byte for byte.
+Errors that are not an HTTP answer (connection failures, timeouts, client-side checks) have
+`status` 0, empty `headers` and `body` `''`. A status without a class of its own — a `3xx`
+(redirects are not followed), an unlisted `4xx` — is the base `SbBoxError`. Catch the subclass
+you care about:
 
 | Class | When |
 |---|---|
@@ -153,7 +220,7 @@ Every failure is an `SbBoxError` with `status`, `code`, `message`, `detail` (raw
 | `ServerError`, `SbBoxConnectionError` | 5xx, network / timeout |
 | `TemplateBuildError`, `WaitTimeoutError` | raised by the `wait*` helpers |
 
-API keys are redacted from every error message.
+API keys are redacted from everything an error carries, not only its message (see above).
 
 ## Running many sandboxes from one process
 
@@ -189,11 +256,16 @@ import { createReadStream, statSync } from 'node:fs'
 await sandbox.files.write('/data/dataset.tar', createReadStream('dataset.tar'), {
   size: statSync('dataset.tar').size,                               // streamed; length checked
 })
-await sandbox.files.download('/data/out.parquet', 'out.parquet')    // streamed to disk
+await sandbox.files.download('/data/out.parquet', 'out.parquet')    // streamed to disk; all or nothing
 for await (const chunk of sandbox.files.readStream('/var/log/app.log')) {
   // …
 }
 ```
+
+`files.download` to a path writes to `<dest>.<random>.part` beside the destination and renames
+it when the whole file has arrived; if it fails, the temporary file is removed and a file that
+was already there keeps its content. A stream you pass as the destination is written as the
+bytes arrive and is yours to discard.
 
 A stream or an iterable of chunks is sent with chunked transfer encoding unless you pass `size`;
 pass it when you know it, so the write is checked against what the sandbox stored. A `Blob`
@@ -209,6 +281,11 @@ does).
   `(await sandbox.refresh()).timeoutAt` first.
 - **`exec` is never retried.** On `ResultUnknownError`, look at the sandbox before running the
   command again.
+- **`requestTimeout` is the request's budget, not the command's.** `exec(cmd, { timeout: 300,
+  requestTimeout: 10 })` still asks the sandbox for a 300 s command; the request ends after
+  10 s with `ResultUnknownError` while the command may keep running.
+- **`connect({ fromSeq: 0 })` is a position** (from the first event); omit `fromSeq` to send
+  none.
 
 ## License
 

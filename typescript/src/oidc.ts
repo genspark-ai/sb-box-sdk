@@ -95,10 +95,13 @@ const EXCHANGE_HINTS: Record<number, string> = {
   404: 'keyless access is not available for this token: check its audience',
 }
 
-async function readBody(res: Response): Promise<unknown> {
-  const text = await res.text()
+function parseText(text: string): unknown {
   if (!text) return undefined
   try { return JSON.parse(text) } catch { return text }
+}
+
+async function readBody(res: Response): Promise<unknown> {
+  return parseText(await res.text())
 }
 
 export interface ExchangeOidcTokenOptions {
@@ -125,21 +128,25 @@ async function exchange(token: string, opts: ExchangeOidcTokenOptions & { userAg
   const timer = setTimeout(() => ac.abort(new Error(`request timed out after ${timeoutS}s`)), timeoutS * 1000)
   let res: Response
   let body: unknown
+  let text = ''
   try {
     res = await doFetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'User-Agent': opts.userAgent, Accept: 'application/json' },
       signal: ac.signal,
+      redirect: 'manual', // the token stays on the API's origin; a 3xx is an error
     })
-    body = await readBody(res)
+    text = await res.text()
+    body = parseText(text)
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
-    throw new SbBoxConnectionError(`POST ${OIDC_EXCHANGE_PATH}: ${scrub(msg, token)}`, e)
+    throw new SbBoxConnectionError(`POST ${OIDC_EXCHANGE_PATH}: ${scrub(msg, token)}`, e, [token])
   } finally {
     clearTimeout(timer)
   }
   if (res.status !== 201 && res.status !== 200) {
-    const err = errorFromResponse(res.status, body, res.headers)
+    // Everything the error carries of the answer is redacted: API keys, and the token just sent.
+    const err = errorFromResponse(res.status, body, res.headers, text, [token])
     const hint = EXCHANGE_HINTS[res.status]
     err.message = scrub(hint ? `${err.message} (${hint})` : err.message, token)
     throw err
@@ -182,7 +189,7 @@ export async function githubActionsToken(audience: string, opts: GithubActionsTo
     body = await readBody(res)
   } catch (e) {
     // The runtime's message is left out on purpose: the request URL and token are the runner's secrets.
-    throw new SbBoxConnectionError(`GitHub OIDC token request: ${ac.signal.aborted ? `timed out after ${timeoutS}s` : 'connection failed'}`, e)
+    throw new SbBoxConnectionError(`GitHub OIDC token request: ${ac.signal.aborted ? `timed out after ${timeoutS}s` : 'connection failed'}`, e, [requestToken, url])
   } finally {
     clearTimeout(timer)
   }
