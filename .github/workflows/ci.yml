@@ -22,7 +22,7 @@ jobs:
         with: { python-version: "${{ matrix.python }}" }
       - run: pip install -e '.[dev]' mypy build
       - run: ruff check . && ruff format --check .
-      - run: mypy --strict sbbox examples
+      - run: mypy --strict sbbox examples e2e
       - run: pytest -q
       - run: python -m build --wheel --sdist
 
