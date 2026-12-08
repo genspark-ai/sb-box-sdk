@@ -74,6 +74,48 @@ for ev in sb.exec_stream("for i in 1 2 3; do echo $i; sleep 1; done"):
         print("exit", ev.exit_code)
 ```
 
+Every streamed answer — `sb.exec_stream(…)`, `cmd.connect()`, `pty.connect()`,
+`sb.files.read_stream(…)` — is a `Stream` (`AsyncStream` in the async client): an iterator that
+owns one HTTP response. Read to its end, it closes itself. **When you may stop before the end,
+use it in a `with` block** (or call `close()`): the connection is released as the block is left,
+whatever the reason — `break`, `return`, an exception.
+
+```python
+with sb.exec_stream("tail -f /var/log/app.log") as events:
+    for ev in events:
+        if ev.kind == "stdout" and "ready" in ev.data:
+            break  # the response is closed here; the command keeps running
+```
+
+```python
+async with sb.exec_stream("tail -f /var/log/app.log") as events:  # or contextlib.aclosing(...)
+    async for ev in events:
+        if "ready" in ev.data:
+            break
+```
+
+What is guaranteed, by form:
+
+| | sync | async |
+|---|---|---|
+| the stream ends, fails or times out | closed before the loop is left / the error reaches you | the same |
+| the task is cancelled while waiting for the next item | — | closed before the cancellation reaches you |
+| `with` / `async with`, `close()` / `await aclose()` | closed at that point, whatever the reason | the same |
+| a bare loop left by `break`, `return` or an exception in its body | closed when the stream object is released: on CPython as the loop is left if nothing else refers to it (an exception keeps it for as long as its traceback) | closed by the event loop soon after the object is released — on its next turn, not before your code goes on |
+| `exec(on_stdout=…)`, `cmd.result(…)`, `files.download(…)` | the SDK owns the loop: closed before the call returns or raises, a callback that raises included | the same, a cancellation included |
+
+Closing twice is harmless, a closed stream yields nothing more, and a stream that was never read
+sends no request.
+
+`cmd.connect(request_timeout=30)`, `cmd.result(request_timeout=30)` and
+`pty.connect(request_timeout=30)` bound the **silence** of a command's or a terminal's stream:
+the longest it may go without a byte (the wait for the answer to begin included), not how long it
+runs. When it is exceeded the stream raises `TransportError` and is closed. Without it these
+streams have no bound of their own.
+
+Iterating `cmd.connect()` hands you each chunk and keeps nothing; `cmd.result()` is the call that
+collects — it returns the whole stdout / stderr and leaves them on `cmd.stdout` / `cmd.stderr`.
+
 Async:
 
 ```python
@@ -96,8 +138,9 @@ sb.files.write("/home/user/in.json", payload)
 
 cmd = sb.commands.ref(exec_id)  # a command started earlier, by its exec id — no request
 cmd.input("yes\n")
-for ev in cmd.connect(from_seq=last_seq):  # from_seq=0: from the first event
-    ...
+with cmd.connect(from_seq=last_seq, request_timeout=60) as events:  # from_seq=0: from the first event
+    for ev in events:  # request_timeout: give up after 60 s without a byte
+        ...
 term = sb.pty.ref(exec_id)  # likewise: input / resize / kill / connect
 ```
 

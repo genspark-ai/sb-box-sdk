@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.3.1 — unreleased
+
+Two things found while putting a service onto 0.3.0
+([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)).
+
+Fixed
+- A stream the consumer stops reading is closed. `exec_stream` and a command's or a terminal's
+  `connect()` were generators wrapped around the HTTP stream: when the consumer stopped early —
+  `break`, an exception in its loop or in an `exec(on_stdout=…)` / `result(…)` callback, a
+  cancelled task — the response stayed open, and its pooled connection busy, until the generators
+  were finalised (in the async client, only when the garbage collector and then the event loop
+  got to them). They now return a `Stream` / `AsyncStream`, which closes the response when the
+  stream ends, fails, times out or is cancelled while waiting; on `close()` / `aclose()`; and
+  when a `with` / `async with` block is left. `exec` with callbacks, `result()` and
+  `files.download` close it before they return or raise. A bare `for … break` still has no hook
+  of its own: use the `with` form to release the connection at that point (the README has the
+  table of what each form guarantees).
+- Iterating `connect()` no longer keeps the output. In 0.3.0 every `stdout` / `stderr` chunk a
+  `connect()` iteration yielded was also appended to `cmd.stdout` / `cmd.stderr`, so a consumer
+  with its own copy held the output twice and a long-running command grew the handle without
+  bound. Now `connect()` keeps nothing — `cmd.stdout` / `cmd.stderr` are empty after it — and
+  `result()` is the call that collects: it returns the whole output as before and leaves it on
+  `cmd.stdout` / `cmd.stderr`. A second `result()` on the same handle holds what that call
+  collected (0.3.0 appended it to the first).
+- A transport error whose cause has no text (a read timeout) names the cause:
+  `GET …/connect: ReadTimeout` instead of an empty message.
+
+Added
+- `request_timeout=` on `BackgroundCommand.connect()` / `.result()` and `Pty.connect()` (sync and
+  async): the longest the stream may stay silent — the wait for the answer to begin included —
+  not how long it runs. On expiry the stream raises `TransportError` and is closed. For
+  `result()` it also bounds the request for the exit status that follows the stream. Not given:
+  no bound, as before.
+- `sbbox.Stream` / `sbbox.AsyncStream`: what `exec_stream`, `connect()` and `files.read_stream`
+  return — still iterators, plus `close()` / `aclose()`, `.closed`, and `with` / `async with`.
+
+Changed for 0.3.0 callers
+- The streamed calls return an iterator object instead of a generator: `.send()` / `.throw()` /
+  `.asend()` / `.athrow()` are gone (iteration, `close()` / `aclose()` are as they were). In the
+  async client `exec_stream`, `connect` and `read_stream` were and are called without `await`.
+
 ## 0.3.0 — 2026-12-08
 
 What a server-side integrator — a service that calls the API on behalf of its users — still
