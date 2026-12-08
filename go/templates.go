@@ -20,9 +20,10 @@ func decode(b []byte, out any) error {
 type TemplatesService struct{ c *Client }
 
 // Build starts an asynchronous template build; poll with WaitReady.
-func (s *TemplatesService) Build(ctx context.Context, req TemplateBuildRequest) (*TemplateBuild, error) {
+// WithRequestTimeout bounds the request (default 120 s).
+func (s *TemplatesService) Build(ctx context.Context, req TemplateBuildRequest, opts ...CallOption) (*TemplateBuild, error) {
 	var out TemplateBuild
-	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: "/templates/build", json: req, timeout: 120 * time.Second}, &out)
+	err := s.c.call(ctx, &requestSpec{method: http.MethodPost, path: "/templates/build", json: req, timeout: bootTimeout}, newCallConfig(opts), &out)
 	return &out, err
 }
 
@@ -46,7 +47,7 @@ func (s *TemplatesService) WaitReady(ctx context.Context, id string, timeout, in
 		case "ready":
 			return t, nil
 		case "error":
-			return nil, &TemplateBuildError{TemplateID: id, BuildError: t.BuildError}
+			return nil, &TemplateBuildError{TemplateID: id, BuildError: Redact(t.BuildError)}
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("sbbox: template %s still %q after %s", id, t.Status, timeout)
@@ -66,6 +67,17 @@ func (s *TemplatesService) List(ctx context.Context) ([]Template, error) {
 	}
 	err := s.c.doJSON(ctx, &requestSpec{method: http.MethodGet, path: "/templates", retry: true}, &out)
 	return out.Templates, err
+}
+
+// ListPage is List with the envelope of the answer: Items are the rows,
+// HasMore the answer's "hasMore" (false when it has none), Raw the answer as
+// received. WithExtraQuery adds query parameters.
+func (s *TemplatesService) ListPage(ctx context.Context, opts ...CallOption) (*Page[Template], error) {
+	var raw json.RawMessage
+	if err := s.c.call(ctx, &requestSpec{method: http.MethodGet, path: "/templates", retry: true}, newCallConfig(opts), &raw); err != nil {
+		return nil, err
+	}
+	return decodePage[Template](raw, "templates")
 }
 
 // Shared returns templates shared with the caller.
@@ -93,7 +105,7 @@ type grantBody struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-func (c *Client) putGrant(ctx context.Context, base, userID string, opts *GrantOptions) (*Grant, error) {
+func (c *Client) putGrant(ctx context.Context, base, userID string, opts *GrantOptions, callOpts []CallOption) (*Grant, error) {
 	b := grantBody{Perm: "read"}
 	if opts != nil {
 		if opts.Perm != "" {
@@ -102,7 +114,7 @@ func (c *Client) putGrant(ctx context.Context, base, userID string, opts *GrantO
 		b.ExpiresAt, b.Reason = opts.ExpiresAt, opts.Reason
 	}
 	var out Grant
-	err := c.doJSON(ctx, &requestSpec{method: http.MethodPut, path: base + "/grants/" + url.PathEscape(userID), json: b}, &out)
+	err := c.call(ctx, &requestSpec{method: http.MethodPut, path: base + "/grants/" + url.PathEscape(userID), json: b}, newCallConfig(callOpts), &out)
 	return &out, err
 }
 
@@ -117,8 +129,8 @@ func (c *Client) deleteGrant(ctx context.Context, base, userID string) error {
 }
 
 // Grant shares a template with a user (opts nil = read).
-func (s *TemplatesService) Grant(ctx context.Context, id, userID string, opts *GrantOptions) (*Grant, error) {
-	return s.c.putGrant(ctx, "/templates/"+url.PathEscape(id), userID, opts)
+func (s *TemplatesService) Grant(ctx context.Context, id, userID string, opts *GrantOptions, callOpts ...CallOption) (*Grant, error) {
+	return s.c.putGrant(ctx, "/templates/"+url.PathEscape(id), userID, opts, callOpts)
 }
 
 // Grants lists a template's grants.

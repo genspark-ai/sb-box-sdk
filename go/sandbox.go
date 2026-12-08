@@ -3,6 +3,8 @@ package sbbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +20,8 @@ import (
 )
 
 // Sandbox is a handle bound to a client. Its embedded SandboxInfo is the
-// record as of the last call that returned one (Refresh updates it).
+// record as of the last call that returned one (Refresh updates it); on a
+// handle made with Sandboxes.Ref it holds the ID only until then.
 type Sandbox struct {
 	SandboxInfo
 	c        *Client
@@ -65,17 +69,30 @@ func (sb *Sandbox) adopt(info *SandboxInfo, err error) error {
 // Kill deletes the sandbox.
 func (sb *Sandbox) Kill(ctx context.Context) error { return sb.svc().Kill(ctx, sb.ID) }
 
-// Freeze snapshots the sandbox (see SandboxesService.Freeze).
-func (sb *Sandbox) Freeze(ctx context.Context, wait bool) error {
-	return sb.adopt(sb.svc().Freeze(ctx, sb.ID, wait))
+// Freeze snapshots the sandbox (see SandboxesService.Freeze). The handle
+// takes the record the answer (or the wait) gave; an answer that is only a
+// state ("freezing", without wait) updates State alone.
+func (sb *Sandbox) Freeze(ctx context.Context, wait bool, opts ...CallOption) error {
+	info, whole, err := sb.svc().freeze(ctx, sb.ID, wait, opts)
+	if err != nil {
+		return err
+	}
+	if whole {
+		sb.SandboxInfo = *info
+	} else if info.State != "" {
+		sb.State = info.State
+	}
+	return nil
 }
 
-// Resume brings the sandbox back (timeout seconds, 0 = unchanged).
+// Resume brings the sandbox back (timeout seconds, 0 = unchanged;
+// WithLifetime for a lifetime with a fraction).
 func (sb *Sandbox) Resume(ctx context.Context, timeout int, opts ...CallOption) error {
 	return sb.adopt(sb.svc().Resume(ctx, sb.ID, timeout, opts...))
 }
 
-// Rollback restores a save point (0 = newest).
+// Rollback restores a save point (0 = newest). WithLifetime sets the
+// sandbox's new lifetime.
 func (sb *Sandbox) Rollback(ctx context.Context, version int, opts ...CallOption) error {
 	return sb.adopt(sb.svc().Rollback(ctx, sb.ID, version, 0, opts...))
 }
@@ -86,8 +103,9 @@ func (sb *Sandbox) Clone(ctx context.Context, version int, metadata map[string]s
 }
 
 // SetTimeout sets the lifetime deadline in seconds (0 clears it).
-func (sb *Sandbox) SetTimeout(ctx context.Context, seconds int) error {
-	return sb.svc().SetTimeout(ctx, sb.ID, seconds)
+// WithLifetime gives a lifetime with a fraction in place of seconds.
+func (sb *Sandbox) SetTimeout(ctx context.Context, seconds int, opts ...CallOption) error {
+	return sb.svc().SetTimeout(ctx, sb.ID, seconds, opts...)
 }
 
 // Reset reboots the sandbox from its disk.
@@ -97,8 +115,8 @@ func (sb *Sandbox) Reset(ctx context.Context, opts ...CallOption) error {
 
 // GrowDisk grows the disk to diskSizeGB (see SandboxesService.GrowDisk) and
 // updates the handle from the answer. opts nil = apply now.
-func (sb *Sandbox) GrowDisk(ctx context.Context, diskSizeGB int, opts *GrowDiskOptions) (*ResourceUpdate, error) {
-	out, err := sb.svc().GrowDisk(ctx, sb.ID, diskSizeGB, opts)
+func (sb *Sandbox) GrowDisk(ctx context.Context, diskSizeGB int, opts *GrowDiskOptions, callOpts ...CallOption) (*ResourceUpdate, error) {
+	out, err := sb.svc().GrowDisk(ctx, sb.ID, diskSizeGB, opts, callOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +126,8 @@ func (sb *Sandbox) GrowDisk(ctx context.Context, diskSizeGB int, opts *GrowDiskO
 
 // Migrate moves the sandbox onto another template, keeping its disk (see
 // SandboxesService.Migrate), and updates the handle from the answer.
-func (sb *Sandbox) Migrate(ctx context.Context, opts MigrateOptions) (*Migration, error) {
-	out, err := sb.svc().Migrate(ctx, sb.ID, opts)
+func (sb *Sandbox) Migrate(ctx context.Context, opts MigrateOptions, callOpts ...CallOption) (*Migration, error) {
+	out, err := sb.svc().Migrate(ctx, sb.ID, opts, callOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +140,14 @@ func (sb *Sandbox) Metrics(ctx context.Context, start, end int64) ([]Metric, err
 	return sb.svc().Metrics(ctx, sb.ID, start, end)
 }
 
-// PortURL returns the public URL of a guest port.
+// MetricsPage is Metrics with the answer as received (Page.Raw).
+func (sb *Sandbox) MetricsPage(ctx context.Context, start, end int64) (*Page[Metric], error) {
+	return sb.svc().MetricsPage(ctx, sb.ID, start, end)
+}
+
+// PortURL returns the public URL of a guest port. It is "" while the record
+// has not been fetched (a handle made with Sandboxes.Ref, before Refresh):
+// there is no port URL to fill in yet.
 func (sb *Sandbox) PortURL(port int) string { return sb.PortURLFor(port) }
 
 // ShellCommand wraps a shell string as an argv: ["/bin/sh", "-c", s].
@@ -155,22 +180,23 @@ func execBody(command []string, opts *ExecOptions) (map[string]any, int) {
 // With opts.OnStdout / opts.OnStderr the output is streamed: each callback
 // gets the chunks as they arrive, and the result still carries the whole
 // output. Exec is never retried; a connection lost after the request was sent
-// is a *ResultUnknownError.
-func (sb *Sandbox) Exec(ctx context.Context, command []string, opts *ExecOptions) (*CommandResult, error) {
+// is a *ResultUnknownError. WithRequestTimeout replaces the request budget
+// (the command's Timeout + 30 s); the command's own Timeout is unchanged.
+func (sb *Sandbox) Exec(ctx context.Context, command []string, opts *ExecOptions, callOpts ...CallOption) (*CommandResult, error) {
 	if opts != nil && (opts.OnStdout != nil || opts.OnStderr != nil) {
-		return sb.execCallbacks(ctx, command, opts)
+		return sb.execCallbacks(ctx, command, opts, callOpts)
 	}
 	body, timeout := execBody(command, opts)
 	var out CommandResult
-	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, &out)
+	err := sb.c.call(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, newCallConfig(callOpts), &out)
 	if err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (sb *Sandbox) execCallbacks(ctx context.Context, command []string, opts *ExecOptions) (*CommandResult, error) {
-	st, err := sb.ExecStream(ctx, command, opts)
+func (sb *Sandbox) execCallbacks(ctx context.Context, command []string, opts *ExecOptions, callOpts []CallOption) (*CommandResult, error) {
+	st, err := sb.ExecStream(ctx, command, opts, callOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +228,7 @@ func (sb *Sandbox) execCallbacks(ctx context.Context, command []string, opts *Ex
 
 // streamFailure is the error an "error" event of a streamed command stands for.
 func streamFailure(ev ExecEvent) error {
-	msg := ev.Data
+	msg := Redact(ev.Data)
 	if msg == "" {
 		msg = "command failed"
 	}
@@ -217,10 +243,15 @@ func streamFailure(ev ExecEvent) error {
 
 // ExecStream runs a command and streams its output as events. The command is
 // never retried; when the stream breaks before the "exit" event, Err is a
-// *ResultUnknownError.
-func (sb *Sandbox) ExecStream(ctx context.Context, command []string, opts *ExecOptions) (*ExecStream, error) {
+// *ResultUnknownError. WithRequestTimeout replaces the budget of the stream
+// (the command's Timeout + 30 s).
+func (sb *Sandbox) ExecStream(ctx context.Context, command []string, opts *ExecOptions, callOpts ...CallOption) (*ExecStream, error) {
 	body, timeout := execBody(command, opts)
-	resp, err := sb.c.do(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/sse/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, accept: "text/event-stream", long: true, sent: true})
+	spec := &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/sse/exec"), json: body, timeout: time.Duration(timeout+30) * time.Second, accept: "text/event-stream", long: true, sent: true}
+	if err := newCallConfig(callOpts).apply(spec); err != nil {
+		return nil, err
+	}
+	resp, err := sb.c.do(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +259,8 @@ func (sb *Sandbox) ExecStream(ctx context.Context, command []string, opts *ExecO
 }
 
 // RunCode runs code in the sandbox's stateful interpreter (public base only).
-func (sb *Sandbox) RunCode(ctx context.Context, code string, opts *RunCodeOptions) (*CodeResult, error) {
+// WithRequestTimeout replaces the request budget (Timeout + 30 s).
+func (sb *Sandbox) RunCode(ctx context.Context, code string, opts *RunCodeOptions, callOpts ...CallOption) (*CodeResult, error) {
 	body := map[string]any{"code": code, "language": "python"}
 	timeout := 60
 	if opts != nil {
@@ -250,7 +282,7 @@ func (sb *Sandbox) RunCode(ctx context.Context, code string, opts *RunCodeOption
 	}
 	body["timeout"] = timeout
 	var out CodeResult
-	err := sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/run-code"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, &out)
+	err := sb.c.call(ctx, &requestSpec{method: http.MethodPost, path: sbPath(sb.ID, "/run-code"), json: body, timeout: time.Duration(timeout+30) * time.Second, long: true, sent: true}, newCallConfig(callOpts), &out)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +292,8 @@ func (sb *Sandbox) RunCode(ctx context.Context, code string, opts *RunCodeOption
 // Commands covers background commands.
 type Commands struct{ sb *Sandbox }
 
-// BackgroundCommand is a command started with Commands.Start.
+// BackgroundCommand is a command started with Commands.Start, or a handle
+// made from its exec id with Commands.Attach (PID 0 = not known).
 type BackgroundCommand struct {
 	ExecID string `json:"execId"`
 	PID    int    `json:"pid"`
@@ -306,7 +339,14 @@ func (b *BackgroundCommand) Result(ctx context.Context, opts *ResultOptions) (*C
 	if opts == nil {
 		opts = &ResultOptions{}
 	}
-	st, err := b.ConnectFrom(ctx, opts.FromSeq)
+	var from *int64
+	switch {
+	case opts.FromSeq > 0:
+		from = &opts.FromSeq
+	case opts.FromStart:
+		from = new(int64)
+	}
+	st, err := b.connect(ctx, from)
 	switch {
 	case IsNotFound(err):
 		// Already exited and no longer attachable: only the exit status is left.
@@ -349,10 +389,11 @@ func startBody(command []string, opts *StartOptions) map[string]any {
 	return body
 }
 
-// Start launches a command in the background.
-func (c *Commands) Start(ctx context.Context, command []string, opts *StartOptions) (*BackgroundCommand, error) {
+// Start launches a command in the background. WithRequestTimeout bounds the
+// request (default 120 s: the start may first have to resume a frozen sandbox).
+func (c *Commands) Start(ctx context.Context, command []string, opts *StartOptions, callOpts ...CallOption) (*BackgroundCommand, error) {
 	var out BackgroundCommand
-	if err := c.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(c.sb.ID, "/commands/start"), json: startBody(command, opts)}, &out); err != nil {
+	if err := c.sb.c.call(ctx, &requestSpec{method: http.MethodPost, path: sbPath(c.sb.ID, "/commands/start"), json: startBody(command, opts), timeout: bootTimeout}, newCallConfig(callOpts), &out); err != nil {
 		return nil, err
 	}
 	out.sb = c.sb
@@ -379,7 +420,12 @@ func (c *Commands) SendStdin(ctx context.Context, pid int, data string) error {
 	return c.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(c.sb.ID, "/commands/send-stdin"), json: map[string]any{"pid": pid, "data": data}}, nil)
 }
 
-// Attach rebinds a command obtained elsewhere (e.g. from List) to this sandbox.
+// Attach returns a handle for a running command from its exec id, without
+// sending a request (the "ref" of the other SDKs). pid 0 = not known: Input,
+// Close, Wait, Connect / ConnectFrom and Result go by the exec id alone, and
+// Kill looks the pid up first. The output the handle has seen (Stdout /
+// Stderr) starts empty. An empty exec id is refused client-side: every call
+// on such a handle fails before anything is sent.
 func (c *Commands) Attach(execID string, pid int) *BackgroundCommand {
 	return &BackgroundCommand{ExecID: execID, PID: pid, sb: c.sb}
 }
@@ -411,9 +457,38 @@ func (b *BackgroundCommand) Wait(ctx context.Context) (int, error) {
 	return out.ExitCode, err
 }
 
-// Kill signals the command (signal 0 = 9).
+// Kill signals the command (signal 0 = 9). The signal goes by pid: when the
+// handle has none (Commands.Attach with pid 0), the running commands are
+// listed once, the pid of the row with this exec id is kept on the handle
+// (PID), and then the signal is sent. No such row is a *NotFoundError (Status
+// 404) made by the SDK: no signal is sent.
 func (b *BackgroundCommand) Kill(ctx context.Context, signal int) error {
-	return b.sb.Commands.Kill(ctx, b.PID, signal)
+	if strings.TrimSpace(b.ExecID) == "" {
+		return errors.New("sbbox: BackgroundCommand.Kill: the handle has no exec id")
+	}
+	b.mu.Lock()
+	pid := b.PID
+	b.mu.Unlock()
+	if pid == 0 {
+		rows, err := b.sb.Commands.List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if r.ExecID == b.ExecID {
+				pid = r.PID
+				break
+			}
+		}
+		if pid == 0 {
+			return &NotFoundError{&APIError{Status: http.StatusNotFound, Fields: map[string]any{},
+				Message: fmt.Sprintf("command %s is not running in sandbox %s (it is not in the list of commands)", b.ExecID, b.sb.ID)}}
+		}
+		b.mu.Lock()
+		b.PID = pid
+		b.mu.Unlock()
+	}
+	return b.sb.Commands.Kill(ctx, pid, signal)
 }
 
 // Connect attaches to the command's output stream (SSE; user guide §8.3 /
@@ -421,18 +496,28 @@ func (b *BackgroundCommand) Kill(ctx context.Context, signal int) error {
 // The stream yields "stdout" / "stderr" events carrying Seq, a "gap"
 // event when the server had to drop unread output, "error" on a server-side
 // failure, and a final "done" event once the command has exited. Detaching
-// never kills the command. A command the server already reaped answers either
-// a NotFoundError or an "error" event followed by "done".
+// never kills the command. A stream that does not exist (an unknown exec id,
+// a command the server already reaped) is a *NotFoundError, not an empty
+// stream; a reaped command may also answer an "error" event followed by
+// "done". Connect sends no position.
 func (b *BackgroundCommand) Connect(ctx context.Context) (*ExecStream, error) {
-	return b.ConnectFrom(ctx, 0)
+	return b.connect(ctx, nil)
 }
 
 // ConnectFrom is Connect re-attaching after fromSeq (the last Seq you
-// processed) so nothing is replayed; 0 starts from the beginning.
+// processed) so nothing is replayed. 0 is a position too: from the first
+// event (from_seq=0). A negative fromSeq sends no position, like Connect.
 func (b *BackgroundCommand) ConnectFrom(ctx context.Context, fromSeq int64) (*ExecStream, error) {
+	if fromSeq < 0 {
+		return b.connect(ctx, nil)
+	}
+	return b.connect(ctx, &fromSeq)
+}
+
+func (b *BackgroundCommand) connect(ctx context.Context, fromSeq *int64) (*ExecStream, error) {
 	spec := &requestSpec{method: http.MethodGet, path: b.path("/connect"), timeout: -1, accept: "text/event-stream", long: true}
-	if fromSeq > 0 {
-		spec.query = url.Values{"from_seq": {strconv.FormatInt(fromSeq, 10)}}
+	if fromSeq != nil {
+		spec.query = url.Values{"from_seq": {strconv.FormatInt(*fromSeq, 10)}}
 	}
 	resp, err := b.sb.c.do(ctx, spec)
 	if err != nil {
@@ -624,15 +709,24 @@ func (f *Files) ReadStream(ctx context.Context, path string, opts *ReadOptions) 
 	return resp.Body, nil
 }
 
-// Download streams the file into dest — a local path (created or truncated)
-// or an io.Writer — and returns the byte count. A transfer that fails midway
-// leaves the partial local file in place.
+// Download streams the file into dest — a local path or an io.Writer — and
+// returns the byte count.
+//
+// With a path, the bytes go to a temporary file in the same directory
+// (<dest>.<random>.part) that is renamed onto dest once the whole file has
+// arrived. On any failure (a missing file, a broken connection, a full disk)
+// the temporary file is removed: no empty or partial file is left, and a
+// file that was already at dest keeps its content. A dest that is a symbolic
+// link is written through, and a replaced file keeps its permission bits.
+//
+// An io.Writer is written as the bytes arrive and is the caller's to discard
+// when the transfer fails.
 func (f *Files) Download(ctx context.Context, path string, dest any, opts *ReadOptions) (int64, error) {
 	var w io.Writer
-	var created *os.File
+	var part *partFile
 	switch d := dest.(type) {
 	case string:
-		// Ask for the file first: a missing remote file must not truncate dest.
+		// Ask for the file first: nothing is created for a missing remote file.
 	case io.Writer:
 		w = d
 	default:
@@ -644,15 +738,15 @@ func (f *Files) Download(ctx context.Context, path string, dest any, opts *ReadO
 	}
 	defer rc.Close()
 	if name, ok := dest.(string); ok {
-		if created, err = os.Create(name); err != nil {
+		if part, err = newPartFile(name); err != nil {
 			return 0, err
 		}
-		w = created
+		w = part.f
 	}
 	sink := &sinkWriter{w: w}
 	n, err := io.Copy(sink, rc)
-	if created != nil {
-		if cerr := created.Close(); err == nil {
+	if part != nil {
+		if cerr := part.finish(err == nil); err == nil && cerr != nil {
 			err = cerr
 			sink.err = cerr
 		}
@@ -664,6 +758,49 @@ func (f *Files) Download(ctx context.Context, path string, dest any, opts *ReadO
 		return n, &TransportError{Err: err}
 	}
 	return n, nil
+}
+
+// partFile is the temporary file of a download to a path.
+type partFile struct {
+	f     *os.File
+	final string
+}
+
+func newPartFile(dest string) (*partFile, error) {
+	final := dest
+	// Write through a symbolic link, as writing to dest itself would.
+	if resolved, err := filepath.EvalSymlinks(dest); err == nil {
+		final = resolved
+	}
+	suffix := make([]byte, 6)
+	if _, err := rand.Read(suffix); err != nil {
+		return nil, err
+	}
+	tmp := final + "." + hex.EncodeToString(suffix) + ".part"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return nil, err
+	}
+	return &partFile{f: f, final: final}, nil
+}
+
+// finish closes the temporary file and, when the transfer was complete,
+// renames it onto the destination; otherwise (or when that fails) it is
+// removed.
+func (p *partFile) finish(complete bool) error {
+	tmp := p.f.Name()
+	err := p.f.Close()
+	if complete && err == nil {
+		if fi, serr := os.Stat(p.final); serr == nil {
+			// A replaced file keeps its permissions.
+			_ = os.Chmod(tmp, fi.Mode().Perm())
+		}
+		err = os.Rename(tmp, p.final)
+	}
+	if !complete || err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // sinkWriter remembers a write error, to tell a local failure from a broken
@@ -728,15 +865,17 @@ func (f *Files) List(ctx context.Context, path, user string) ([]FileEntry, error
 // Pty covers interactive terminals.
 type Pty struct{ sb *Sandbox }
 
-// PtySession is an open terminal.
+// PtySession is an open terminal: one started with Pty.Open, or a handle made
+// from its exec id with Pty.Attach.
 type PtySession struct {
 	ExecID string `json:"execId"`
 	PID    int    `json:"pid"`
 	sb     *Sandbox
 }
 
-// Open starts a terminal (opts nil = /bin/bash 24×80).
-func (p *Pty) Open(ctx context.Context, opts *PtyOptions) (*PtySession, error) {
+// Open starts a terminal (opts nil = /bin/bash 24×80). WithRequestTimeout
+// bounds the request (default 120 s).
+func (p *Pty) Open(ctx context.Context, opts *PtyOptions, callOpts ...CallOption) (*PtySession, error) {
 	body := map[string]any{"command": []string{"/bin/bash"}, "rows": 24, "cols": 80}
 	if opts != nil {
 		if len(opts.Command) > 0 {
@@ -756,14 +895,18 @@ func (p *Pty) Open(ctx context.Context, opts *PtyOptions) (*PtySession, error) {
 		}
 	}
 	var out PtySession
-	if err := p.sb.c.doJSON(ctx, &requestSpec{method: http.MethodPost, path: sbPath(p.sb.ID, "/pty"), json: body}, &out); err != nil {
+	if err := p.sb.c.call(ctx, &requestSpec{method: http.MethodPost, path: sbPath(p.sb.ID, "/pty"), json: body, timeout: bootTimeout}, newCallConfig(callOpts), &out); err != nil {
 		return nil, err
 	}
 	out.sb = p.sb
 	return &out, nil
 }
 
-// Attach rebinds an existing terminal id to this sandbox.
+// Attach returns a handle for an open terminal from its exec id, without
+// sending a request (the "ref" of the other SDKs). Input, Resize, Kill and
+// Connect go by the exec id alone; pid 0 = not known. An empty exec id is
+// refused client-side: every call on such a handle fails before anything is
+// sent.
 func (p *Pty) Attach(execID string, pid int) *PtySession {
 	return &PtySession{ExecID: execID, PID: pid, sb: p.sb}
 }
@@ -799,6 +942,9 @@ func (s *PtySession) Connect(ctx context.Context) (*PtyStream, error) {
 // ConnectWS opens a bidirectional terminal over WebSocket (GET …/ws/pty).
 // opts nil = /bin/bash 24×80.
 func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
+	if err := checkPath(sbPath(p.sb.ID, "/ws/pty")); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(p.sb.c.baseURL + sbPath(p.sb.ID, "/ws/pty"))
 	if err != nil {
 		return nil, err
@@ -840,7 +986,7 @@ func (p *Pty) ConnectWS(ctx context.Context, opts *PtyOptions) (*PtyWS, error) {
 			}
 			hdr = hreq.Header
 		}
-		return wsDial(ctx, u.String(), hdr, c.long)
+		return wsDial(ctx, u.String(), hdr, c)
 	}
 	conn, err := dial(key)
 	if err != nil && IsAuthentication(err) && c.oidc.renewable() {

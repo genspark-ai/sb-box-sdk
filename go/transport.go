@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +21,7 @@ import (
 )
 
 // Version is the SDK version sent in the User-Agent.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const defaultBaseURL = "https://www.genspark.ai/api/sb-box/v1"
 
@@ -53,6 +55,97 @@ type requestSpec struct {
 // readerOnly hides the concrete type of a streamed body, so net/http neither
 // closes the caller's reader nor guesses a length the SDK already decided.
 type readerOnly struct{ io.Reader }
+
+// checkPath refuses a request whose path has an empty segment: an id that was
+// never given (Sandboxes.Ref(""), Commands.Attach("", 0), Get(ctx, "") …).
+// Nothing is sent.
+func checkPath(p string) error {
+	for i, seg := range strings.Split(p, "/") {
+		if i == 0 {
+			continue
+		}
+		if s, err := url.PathUnescape(seg); err == nil && strings.TrimSpace(s) == "" {
+			return fmt.Errorf("sbbox: empty id in the request path %q: a sandbox, template, command, terminal or user id is required", p)
+		}
+	}
+	return nil
+}
+
+// mergeBody is the JSON body of a call with the caller's extra fields merged
+// in: a shallow merge of top-level keys in which the caller's value wins. A
+// call without a body stays without one unless extra has keys.
+func mergeBody(body any, extra map[string]any) (any, error) {
+	if len(extra) == 0 {
+		return body, nil
+	}
+	out := map[string]json.RawMessage{}
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("sbbox: WithExtraBody: the body of this call is not a JSON object: %w", err)
+		}
+	}
+	for k, v := range extra {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("sbbox: WithExtraBody: %q: %w", k, err)
+		}
+		out[k] = b
+	}
+	return out, nil
+}
+
+// mergeQuery is the query of a call with the caller's extra parameters merged
+// in: the caller's key wins, a nil value leaves the parameter out.
+func mergeQuery(q url.Values, extra map[string]any) url.Values {
+	if len(extra) == 0 {
+		return q
+	}
+	out := url.Values{}
+	for k, v := range q {
+		out[k] = append([]string(nil), v...)
+	}
+	for k, v := range extra {
+		if s, ok := queryText(v); ok {
+			out.Set(k, s)
+		} else {
+			out.Del(k)
+		}
+	}
+	return out
+}
+
+// queryText renders a scalar as the text of a query parameter; false for nil.
+func queryText(v any) (string, bool) {
+	if v == nil {
+		return "", false
+	}
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return "", false
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return rv.String(), true
+	case reflect.Bool:
+		return strconv.FormatBool(rv.Bool()), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(rv.Uint(), 10), true
+	case reflect.Float32:
+		return strconv.FormatFloat(rv.Float(), 'f', -1, 32), true
+	case reflect.Float64:
+		return strconv.FormatFloat(rv.Float(), 'f', -1, 64), true
+	}
+	return fmt.Sprint(rv.Interface()), true
+}
 
 func (c *Client) userAgent() string {
 	ua := "sbbox-go-sdk/" + Version + " (+https://www.genspark.ai/sb-box/docs)"
@@ -243,12 +336,18 @@ func jitter(d time.Duration) time.Duration {
 // do performs the request and returns the response for a 2xx; non-2xx bodies
 // are turned into typed errors. The caller must close the body.
 func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, error) {
+	if err := checkPath(spec.path); err != nil {
+		return nil, err
+	}
+	// A client built with WithRetries(0) repeats nothing: not the idempotent
+	// calls, and not a 503 + Retry-After either.
+	waitOnBusy := spec.honourRetryAfter && c.retries > 0
 	timeout := spec.timeout
 	if timeout == 0 {
 		timeout = c.timeout
 	}
 	var raw []byte
-	if spec.raw != nil && (spec.retry || spec.honourRetryAfter) {
+	if spec.raw != nil && (spec.retry || waitOnBusy) {
 		var err error
 		if raw, err = bufferedBody(spec); err != nil {
 			return nil, err
@@ -259,7 +358,6 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		maxAttempts = 1 + c.retries
 	}
 	deadline, hasDeadline := ctx.Deadline()
-	_ = deadline
 	hc, gate := c.http, c.gate
 	if spec.long {
 		hc, gate = c.long, c.longGate
@@ -329,7 +427,7 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 		resp.Body.Close()
 		cancel()
 		release()
-		lastErr = parseError(resp, body)
+		lastErr = parseError(resp, body, apiKeySecret(key))
 		if resp.StatusCode == http.StatusUnauthorized && !rekeyed && replayable && c.oidc.renewable() {
 			// The key was revoked or expired early: one fresh exchange, one
 			// more try, which does not count as a retry.
@@ -343,7 +441,7 @@ func (c *Client) do(ctx context.Context, spec *requestSpec) (*http.Response, err
 			attempt--
 			continue
 		}
-		if spec.honourRetryAfter && resp.StatusCode == 503 {
+		if waitOnBusy && resp.StatusCode == 503 {
 			wait := 2 * time.Second
 			if e := unwrap(lastErr); e != nil && e.RetryAfter > 0 {
 				wait = e.RetryAfter
@@ -388,6 +486,14 @@ func (c *cancelOnClose) Close() error {
 	err := c.ReadCloser.Close()
 	c.once.Do(c.cancel)
 	return err
+}
+
+// call is doJSON with the options of one call applied to the request.
+func (c *Client) call(ctx context.Context, spec *requestSpec, cfg *callConfig, out any) error {
+	if err := cfg.apply(spec); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, spec, out)
 }
 
 // doJSON performs the request and decodes a JSON answer into out (may be nil).
