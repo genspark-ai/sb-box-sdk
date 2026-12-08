@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-08
 
 Additive, except for the list under "Fixed": a caller that uses none of the new options sends
 the same requests and gets the same results as with 0.2.
