@@ -720,4 +720,4 @@ async def test_async_connect_keeps_nothing_and_result_collects(
 
 
 def test_version_is_0_3_1() -> None:
-    assert sbbox.__version__ == "0.3.1"
+    assert sbbox.__version__ == "0.3.2"

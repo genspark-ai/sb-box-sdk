@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-11
 
 ### Changed
 - `Rollback` with a negative version and `GrowDisk` with a size that is not positive return an

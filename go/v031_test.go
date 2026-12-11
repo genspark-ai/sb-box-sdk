@@ -200,13 +200,13 @@ func quiesce(m *mockServer, c *Client) {
 
 func TestVersionIs031(t *testing.T) {
 	m := newMock(t)
-	if Version != "0.3.1" {
+	if Version != "0.3.2" {
 		t.Fatalf("Version = %q", Version)
 	}
 	if _, err := m.client(t).Limits(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ua := m.last().Header.Get("User-Agent"); !strings.HasPrefix(ua, "sbbox-go-sdk/0.3.1 ") {
+	if ua := m.last().Header.Get("User-Agent"); !strings.HasPrefix(ua, "sbbox-go-sdk/0.3.2 ") {
 		t.Fatalf("user agent %q", ua)
 	}
 }

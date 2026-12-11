@@ -62,11 +62,11 @@ const held: Array<[string, string, Open]> = [
 const before = (name: string) => (name === 'files.readStream' ? 1 : 2)
 
 describe('version', () => {
-  it('is 0.3.1', async () => {
-    expect(SDK_VERSION).toBe('0.3.1')
-    expect(JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version).toBe('0.3.1')
+  it('is 0.3.2', async () => {
+    expect(SDK_VERSION).toBe('0.3.2')
+    expect(JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version).toBe('0.3.2')
     await sb.regions()
-    expect(mock.state.requests.at(-1)!.headers['user-agent']).toMatch(/^sbbox-typescript-sdk\/0\.3\.1 /)
+    expect(mock.state.requests.at(-1)!.headers['user-agent']).toMatch(/^sbbox-typescript-sdk\/0\.3\.2 /)
   })
 })
 
