@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-11
 
 ### Changed
 - `rollback({ version })` with a version that is not a whole number ≥ 0 and `growDisk(size)` with a

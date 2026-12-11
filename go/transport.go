@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the SDK version sent in the User-Agent.
-const Version = "0.3.1"
+const Version = "0.3.2"
 
 const defaultBaseURL = "https://www.genspark.ai/api/sb-box/v1"
 

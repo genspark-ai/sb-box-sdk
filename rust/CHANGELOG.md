@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-11
 
 ### Changed
 - `rollback` with a negative version and `grow_disk` with a size of 0 return `Error::Config`

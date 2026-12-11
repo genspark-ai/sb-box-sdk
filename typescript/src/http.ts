@@ -1,6 +1,6 @@
 import { errorFromResponse, PoolTimeoutError, redact, ResultUnknownError, SbBoxConnectionError, SbBoxError } from './errors.js'
 
-export const SDK_VERSION = '0.3.1'
+export const SDK_VERSION = '0.3.2'
 export const DEFAULT_BASE_URL = 'https://www.genspark.ai/api/sb-box/v1'
 /** Seconds a request may wait for a free connection slot. */
 export const DEFAULT_POOL_TIMEOUT = 15
