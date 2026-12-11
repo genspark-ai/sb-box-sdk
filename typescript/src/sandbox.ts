@@ -775,6 +775,9 @@ export class Sandbox {
   }
 
   async rollback(opts: RollbackOptions = {}): Promise<this> {
+    if (opts.version !== undefined && !(Number.isInteger(opts.version) && opts.version >= 0)) {
+      throw new TypeError('version must be 0 (the newest save point) or the number of an earlier one')
+    }
     const json: Record<string, unknown> = { version: opts.version ?? 0 }
     if (opts.timeout !== undefined) json.timeout = lifetime('timeout', opts.timeout)
     return this.update(await this.http.request<SandboxInfo>(this.p('/rollback'), {
@@ -824,6 +827,7 @@ export class Sandbox {
    */
   async growDisk(diskSizeGB: number, opts: GrowDiskOptions = {}): Promise<ResourceUpdate> {
     if (opts.apply !== undefined && opts.apply !== 'now' && opts.apply !== 'later') throw new TypeError("apply must be 'now' or 'later'")
+    if (!(Number.isInteger(diskSizeGB) && diskSizeGB > 0)) throw new TypeError('diskSizeGB must be a positive whole number of GB')
     const json: Record<string, unknown> = { diskSizeGB }
     if (opts.apply) json.apply = opts.apply
     const raw = (await this.http.request<Record<string, unknown>>(this.p('/resources'), {

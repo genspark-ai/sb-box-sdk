@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Changed
+- `rollback(version=…)` with a negative version and `grow_disk(…)` with a size that is not positive
+  raise `ValueError` before anything is sent (the API answers both with a 400), like a bad `apply`.
+
 ## 0.3.1 — 2026-12-08
 
 Two things found while putting a service onto 0.3.0

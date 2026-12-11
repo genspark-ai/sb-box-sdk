@@ -434,3 +434,6 @@ States: `starting, running, freezing, frozen, exited, failed, unknown` (list onl
 16. Every HTTP error carries `status`, `headers` and the raw `body`; a `3xx` is an error.
 17. A failed download leaves no file behind; a missing command stream is `NotFoundError`;
     `from_seq=0` is a position.
+18. Arguments the API can only answer with a 400 are refused client-side, before any request: a
+    negative `version` on rollback, a disk size that is not positive on `growDisk`, an `apply`
+    that is neither `now` nor `later`.

@@ -850,6 +850,10 @@ describe('resources / migrate / region', () => {
     expect(later.pending).toEqual({ diskSizeGB: 'guest-resize' })
     expect(later.raw.applied).toEqual({ diskSizeGB: 'recorded' })
     await expect(s.growDisk(40, { apply: 'soon' as 'now' })).rejects.toThrow(TypeError)
+    // Refused before anything is sent: a size that is not a positive whole number, a negative version.
+    for (const size of [0, -5, 1.5]) await expect(s.growDisk(size)).rejects.toThrow(TypeError)
+    await expect(s.rollback({ version: -1 })).rejects.toThrow(TypeError)
+    await expect(sb.sandboxes.rollback('sbx-1', { version: -1 })).rejects.toThrow(TypeError)
   })
 
   it('migrate waits out Retry-After and updates the handle', async () => {

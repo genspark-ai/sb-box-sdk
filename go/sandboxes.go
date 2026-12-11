@@ -236,6 +236,9 @@ func (s *SandboxesService) Rollback(ctx context.Context, id string, version, tim
 	cfg := newCallConfig(opts)
 	body := map[string]any{"version": version}
 	var info SandboxInfo
+	if version < 0 {
+		return &info, fmt.Errorf("sbbox: Rollback: version must be 0 (the newest save point) or the number of an earlier one, got %d", version)
+	}
 	if err := cfg.setLifetime(body, timeout, false); err != nil {
 		return &info, err
 	}
@@ -284,6 +287,9 @@ func (s *SandboxesService) Reset(ctx context.Context, id string, opts ...CallOpt
 // GrowDisk grows the disk to diskSizeGB (grow only; online on a running
 // sandbox). The answer says how far it got: Applied / Pending.
 func (s *SandboxesService) GrowDisk(ctx context.Context, id string, diskSizeGB int, opts *GrowDiskOptions, callOpts ...CallOption) (*ResourceUpdate, error) {
+	if diskSizeGB <= 0 {
+		return nil, fmt.Errorf("sbbox: GrowDisk: diskSizeGB must be a positive number of GB, got %d", diskSizeGB)
+	}
 	body := map[string]any{"diskSizeGB": diskSizeGB}
 	if opts != nil && opts.Apply != "" {
 		if opts.Apply != "now" && opts.Apply != "later" {
