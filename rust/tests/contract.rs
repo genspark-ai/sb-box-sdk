@@ -2043,6 +2043,11 @@ async fn grow_disk() {
     let c = builder(&server).build().unwrap();
     let mut sb = c.sandboxes().get("sbx-1").await.unwrap();
     assert_eq!(sb.info().disk_size_gb, Some(20));
+    // Refused before anything is sent: a size of 0, a negative version.
+    let before = server.received_requests().await.unwrap().len();
+    assert!(matches!(sb.grow_disk(0, None).await, Err(Error::Config(_))));
+    assert!(matches!(sb.rollback(-1, None).await, Err(Error::Config(_))));
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
     let r = sb.grow_disk(40, None).await.unwrap();
     let reqs = server.received_requests().await.unwrap();
     let last = reqs.last().unwrap();

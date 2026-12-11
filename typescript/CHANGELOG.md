@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `rollback({ version })` with a version that is not a whole number ≥ 0 and `growDisk(size)` with a
+  size that is not a positive whole number throw `TypeError` before anything is sent (the API
+  answers both with a 400), like a bad `apply`.
+
 ## 0.3.1 — 2026-12-08
 
 Streams ([#14](https://github.com/genspark-ai/sb-box-sdk/issues/14)). The requests a 0.3.0

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `Rollback` with a negative version and `GrowDisk` with a size that is not positive return an
+  error before anything is sent (the API answers both with a 400), like a bad `Apply`.
+
 ## 0.3.1 — 2026-12-08
 
 Streams that end when their consumer does, and a bound on a silent command or terminal stream

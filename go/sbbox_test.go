@@ -1460,6 +1460,12 @@ func TestGrowDisk(t *testing.T) {
 	if _, err := sb.GrowDisk(ctx, 40, &GrowDiskOptions{Apply: "soon"}); err == nil || len(m.reqs) != before {
 		t.Fatalf("bad apply must fail client-side: %v", err)
 	}
+	if _, err := sb.GrowDisk(ctx, 0, nil); err == nil || len(m.reqs) != before {
+		t.Fatalf("a size that is not positive must fail client-side: %v", err)
+	}
+	if err := sb.Rollback(ctx, -1); err == nil || len(m.reqs) != before {
+		t.Fatalf("a negative version must fail client-side: %v", err)
+	}
 	if _, err := sb.GrowDisk(ctx, 10, nil); !IsValidation(err) || sb.DiskSizeGB != 40 {
 		t.Fatalf("not larger → 400: %v", err)
 	}

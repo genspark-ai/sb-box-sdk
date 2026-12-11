@@ -280,6 +280,8 @@ def _no_exit() -> ResultUnknownError:
 def _resources_body(disk_size_gb: int, apply: Optional[str]) -> Dict[str, Any]:
     if apply not in (None, "now", "later"):
         raise ValueError("apply must be 'now' or 'later'")
+    if int(disk_size_gb) <= 0:
+        raise ValueError("disk_size_gb must be a positive number of GB")
     return compact({"diskSizeGB": int(disk_size_gb), "apply": apply})
 
 
@@ -313,6 +315,8 @@ def _start_body(
 
 
 def _lifetime_body(timeout: Optional[Seconds], version: Optional[int] = None) -> Dict[str, Any]:
+    if version is not None and int(version) < 0:
+        raise ValueError("version must be 0 (the newest save point) or the number of an earlier one")
     return compact(
         {
             "version": int(version) if version is not None else None,

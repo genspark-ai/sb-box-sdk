@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `rollback` with a negative version and `grow_disk` with a size of 0 return `Error::Config`
+  before anything is sent (the API answers both with a 400).
+
 ## 0.4.1 — 2026-12-08
 
 0.4.1 (the 0.3.1 rules): what `API.md` calls "Rules added in 0.3.1", in this crate

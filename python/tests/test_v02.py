@@ -283,6 +283,15 @@ def test_grow_disk(api: MockAPI, client: sbbox.Client) -> None:
     assert not r.done and r.pending == {"diskSizeGB": "guest-resize"}
     with pytest.raises(ValueError):
         sb.grow_disk(40, apply="soon")
+    sent = len(api.requests)
+    for size in (0, -5):
+        with pytest.raises(ValueError):
+            sb.grow_disk(size)
+    with pytest.raises(ValueError):
+        sb.rollback(version=-1)
+    with pytest.raises(ValueError):
+        client.sandboxes.rollback("sbx-abc123", version=-1)
+    assert len(api.requests) == sent  # refused before anything is sent
 
 
 def test_migrate_waits_out_retry_after(api: MockAPI, client: sbbox.Client) -> None:

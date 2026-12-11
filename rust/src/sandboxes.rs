@@ -227,6 +227,11 @@ impl Sandboxes {
         version: i64,
         timeout: Option<u64>,
     ) -> Result<SandboxInfo> {
+        if version < 0 {
+            return Err(Error::Config(format!(
+                "version must be 0 (the newest save point) or the number of an earlier one, got {version}"
+            )));
+        }
         let mut body = json!({ "version": version });
         if let Some(t) = self.lifetime_or(timeout)? {
             body["timeout"] = t;
@@ -303,6 +308,11 @@ impl Sandboxes {
         disk_size_gb: u32,
         apply: Option<DiskApply>,
     ) -> Result<ResourceUpdate> {
+        if disk_size_gb == 0 {
+            return Err(Error::Config(
+                "disk_size_gb must be a positive number of GB".into(),
+            ));
+        }
         let mut body = json!({ "diskSizeGB": disk_size_gb });
         if let Some(a) = apply {
             body["apply"] = json!(a);
